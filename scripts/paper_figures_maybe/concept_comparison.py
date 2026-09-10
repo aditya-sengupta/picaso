@@ -4,7 +4,7 @@ import picaso
 import picaso.justdoit as jdi
 import picaso.justplotit as jpi
 import virga
-import virga.justdoit as vj
+import virga.justdoit as vdi
 import astropy.units as u
 import astropy.constants as c
 import numpy as np
@@ -16,7 +16,7 @@ import h5py
 
 import sys
 sys.path.append("..")
-from load_diamondback import diamondback_pt
+from load_diamondback import diamondback_pt, read_diamondback_cloud_structure
 
 teff = 1000
 grav = 1000
@@ -29,11 +29,11 @@ gases = ["MgSiO3", "Mg2SiO4", "Fe", "Al2O3"]
 diamondback_p, diamondback_t = diamondback_pt(teff, grav, fsed)
 
 # then, what if you fixed the Diamondback cloud, but the Bobcat P-T profile, and then ran PICASO with a fixed cloud?
-diamondback_ptk = read_diamondback_clouds(teff, grav_ms2, fsed)
+diamondback_ptk = read_diamondback_cloud_structure(teff, grav, fsed)
 recommended_gases = vdi.recommend_gas(diamondback_p, diamondback_t, metallicity, mean_molecular_weight)
 recommended_gases = np.intersect1d(recommended_gases, gases)
 sum_planet = vdi.Atmosphere(recommended_gases,fsed=fsed,mh=metallicity, mmw = mean_molecular_weight)
-sum_planet.gravity(gravity=grav_ms2, gravity_unit=u.Unit('m/(s**2)'))
+sum_planet.gravity(gravity=grav, gravity_unit=u.Unit('m/(s**2)'))
 sum_planet.ptk(df = diamondback_ptk)
 virga_out = vdi.compute(sum_planet, "~/atmospheres/virga/refrind", og_solver=True)
 
