@@ -3,6 +3,7 @@
 # and adds in irradiation
 
 import os
+import socket
 import psutil
 import sys
 import argparse
@@ -36,6 +37,8 @@ calc_type = "planet"
 picaso_path = os.path.dirname(picaso.__path__[0])
 __refdata__ = os.getenv('picaso_refdata')
 
+data_path = "/data/asengupta" if socket.gethostname() == "k838t" else os.path.join(picaso_path, "data")
+
 mh = '0.0'
 CtoO = '0.46'
 nlevel = 91
@@ -47,11 +50,11 @@ sonora_profile_db = os.path.join(__refdata__,'sonora_grids', 'bobcat', "structur
 
 # effective^4 = equilibrium^4 + intrinsic^4
 # tints = np.arange(100, 2401, 50)
-tints = np.arange(100, 501, 50)
+tints = np.arange(100, 2401, 50)
 # semi_majors = [0.5, 0.13, 0.04, 0.02]
-semi_majors = [0.02, 0.13, 0.5]
+semi_majors = [0.02, 0.04, 0.13, 0.5]
 
-gravs = [10, 17, 31, 56, 100, 178, 316, 562, 1000, 1780, 3160]
+gravs = [10, 17, 31, 56, 100, 177, 316, 562, 1000, 1778, 3160]
 bobcat_temps = np.arange(200, 2401, 100) # it's not quite this, but this'll do fine
 bobcat_gravs = np.array([17, 31, 56, 100, 178, 316, 562, 1000, 1780, 3160])
 
@@ -63,7 +66,7 @@ def semi_major_str(semi_major):
 
 def fname_from_params(grav, tint, semi_major):
     fname_stem = f"unified_tint{tint}_grav{grav}_{semi_major_str(semi_major)}_nc"
-    return os.path.join(picaso_path, "data", "unified_restart", f"{fname_stem}.h5")
+    return os.path.join(data_path, "unified_restart", f"{fname_stem}.h5")
 
 def initial_guess(fname):
     with h5py.File(fname) as f:
@@ -82,12 +85,19 @@ def generate_tasks():
     for grav in gravs:
         for tint in tints:
             for semi_major in semi_majors:
-                yield (grav, tint, semi_major)
+                    fname = fname_from_params(grav, tint, semi_major)
+                    if not os.path.exists(fname):
+                        yield (grav, tint, semi_major)
 
 def run(grav, tint, semi_major, opacity_ck, rank=-1):
     fname = fname_from_params(grav, tint, semi_major)
     try:
-        fname_start = fname_from_params(grav, tint, 0.04)
+        grav_start = grav
+        if grav == 177:
+            grav_start = 100
+        if grav == 1778:
+            grav_start = 1000
+        fname_start = fname_from_params(grav_start, tint, 0.04)
         pressure_start, temperature_start, nstr_upper = initial_guess(fname_start)
         # we did this^ for all except the 0.02 and 0.04 au at 100-800K, relative to unirradiated
         # and we're also doing this for 0.02, 0.13, 0.5 relative to 0.04 for 100-500K
