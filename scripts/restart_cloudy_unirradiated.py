@@ -19,7 +19,6 @@ import argparse
 import warnings
 warnings.filterwarnings('ignore')
 import traceback
-from time import sleep
 
 sys.stdout.reconfigure(line_buffering=True)
 sys.stderr.reconfigure(line_buffering=True)
@@ -44,6 +43,24 @@ from collections import namedtuple
 sys.path.append(".")
 from out_to_hdf5 import out_to_hdf5
 from calculate_t10 import t10, regrid_initial_guess
+
+# codex-written block: gets around recompilation per params in numba
+# Reuse bundle classes: Numba specializes on class identity, not just field names.
+import picaso.climate as climate_module
+
+def cached_namedtuple_factory(module, initial_types=()): 
+    cache = {(cls.__name__, cls._fields): cls for cls in initial_types} 
+    def factory(typename, field_names):
+        fields = tuple(field_names.replace(",", " ").split() if isinstance(field_names, str) else field_names) 
+        key = (typename, fields)
+        if key not in cache:
+            cache[key] = namedtuple(typename, fields, module=module)
+        return cache[key]
+    return factory
+
+jdi.namedtuple = cached_namedtuple_factory(jdi.__name__)
+climate_module.namedtuple = cached_namedtuple_factory(climate_module.__name__, (climate_module.convergence_criteriaT,))
+# end codex-written block
 
 cloudmode = "fixed"
 calc_type = "browndwarf"
@@ -82,7 +99,7 @@ def fsed_str(fsed):
 
 def fname_from_params(grav, tint, fsed):
     fname_stem = f"unified_tint{tint}_grav{grav}_ns_{fsed_str(fsed)}"
-    return os.path.join(data_path, "unified_restart", f"{fname_stem}.h5")
+    return os.path.join(args.output_dir or os.path.join(data_path, "unified_restart"), f"{fname_stem}.h5") # codex
 
 def fname_from_params_condensed(grav, tint, fsed):
     fname_stem = f"unified_tint{tint}_grav{grav}_ns_{fsed_str(fsed)}"
@@ -98,15 +115,30 @@ def initial_guess(fname):
         else:
             nstr_upper = cvz_locs[1]
 
-    nstr_upper = 89
     return pressure_guess, temp_guess, nstr_upper
+
+# codex-written function; i put in each of these intermediate checks myself, this just unifies them
+def completed_raw(fname):
+    # Validate raw output; a failed or interrupted result must remain eligible.
+    try:
+        with h5py.File(fname, "r") as f:
+            temperature = np.asarray(f["temperature"])
+            pressure = np.asarray(f["pressure"])
+            return (f["converged"][()] == 1 and temperature.shape == (nlevel,)
+                    and pressure.shape == temperature.shape and np.all(np.isfinite(pressure))
+                    and np.all(pressure > 0) and np.all(np.diff(pressure) > 0)
+                    and np.all(np.isfinite(temperature)) and np.max(temperature) < 5100.0 
+                    and "spectrum_output_thermal" in f and "t10" in f.attrs)
+    except (OSError, KeyError, ValueError, TypeError): 
+        return False 
+# end codex-written function
 
 def generate_tasks():
     for grav in gravs:
         for tint in tints:
             for fsed in fseds:
                 fname = fname_from_params_condensed(grav, tint, fsed)
-                if not os.path.exists(fname):
+                if not os.path.exists(fname) and not completed_raw(fname_from_params(grav, tint, fsed)):
                     yield (grav, tint, fsed)
 
 def run(grav, tint, fsed, opacity_ck, rank=-1):
@@ -119,14 +151,13 @@ def run(grav, tint, fsed, opacity_ck, rank=-1):
         attempt = 0
         while not acceptable and attempt < max_attempts:
             attempt += 1
-            pressure_grid = np.logspace(np.log10(np.min(pressure_start)), np.log10(max_pressure) * 4, nlevel)
+            pressure_grid = np.logspace(np.log10(np.min(pressure_start)), np.log10(max_pressure), nlevel)
             temp_guess = regrid_initial_guess(pressure_start, temperature_start, pressure_grid)
             rcb_pressure = pressure_start[nstr_upper]
-            # nstr_upper = min(89, np.argmin(np.abs(pressure_grid - rcb_pressure)) + 1) # account for the regrid in picking nstr_upper
-            nstr_upper = 89
+            nstr_upper = min(89, np.argmin(np.abs(pressure_grid - rcb_pressure)) + 1) # account for the regrid in picking nstr_upper
             nstr_upper_init = nstr_upper
             temp_guess_init = np.copy(temp_guess)
-            print(f"[{grav}, {tint}, {fsed}] Starting at nstr_upper = {nstr_upper} on rank {rank}")
+            print(f"[{grav}, {tint}, {fsed}] attempt={attempt}/{max_attempts} P_bottom={pressure_grid[-1]:.6g} T_guess_max={np.max(temp_guess):.3f} nstr_upper={nstr_upper} rank={rank}") # codex
 
             cl_run = jdi.inputs(calculation=calc_type, climate = True) # start a calculation - need to not have "brown" in `calculation`. BD almost always means free-floating.
             cl_run.gravity(gravity=grav, gravity_unit=u.Unit('m/(s**2)')) # input gravity
@@ -141,6 +172,7 @@ def run(grav, tint, fsed, opacity_ck, rank=-1):
             cl_run.fix_virga_clouds(virga_out)
             cl_run.atmosphere(mh=1, cto_relative=1, chem_method='visscher') # on the fly mixing
             out = cl_run.climate(opacity_ck, save_all_profiles=True, with_spec=True, verbose=False)
+            print(f"[{grav}, {tint}, {fsed}] done")
             max_temperature = np.max(out["temperature"])
             acceptable = np.isfinite(max_temperature) and max_temperature < 5100.0
             if not acceptable:
@@ -152,6 +184,7 @@ def run(grav, tint, fsed, opacity_ck, rank=-1):
         if not acceptable:
             raise RuntimeError(f"temperature remained too hot ({max_temperature:.3f} K) after {max_attempts} attempts")
 
+        print(f"[{grav}, {tint}, {fsed}] solver_converged={out['converged']} profiles={np.size(out['all_profiles']) // nlevel}")
         fname_tmp = f"{fname}.tmp.{MPI.Get_processor_name()}.{rank}.{os.getpid()}"
         with h5py.File(fname_tmp, "w") as f:
             f["temp_guess"] = temp_guess_init
@@ -177,7 +210,7 @@ def run(grav, tint, fsed, opacity_ck, rank=-1):
         if 'virga_planet' in locals():
             del virga_planet
 
-        return True
+        return bool(out["converged"] == 1)
 
     except Exception as e:
         if 'fname_tmp' in locals():
@@ -188,8 +221,6 @@ def run(grav, tint, fsed, opacity_ck, rank=-1):
         print(f"[{grav}, {tint}, {fsed}] ✗ Error: {e}")
         print(traceback.format_exc())
         return False
-    finally:
-        gc.collect()
 
 comm = MPI.COMM_WORLD
 rank = comm.Get_rank()
@@ -202,30 +233,57 @@ def abort_on_unhandled(exc_type, exc, tb):
 
 sys.excepthook = abort_on_unhandled
 
-opacity_ck = None
-if rank == 0:
-    print(f"Starting run")
+# codex-written block: fixes some previous MPI problems with job scheduling.
+# Rank zero schedules work; workers request another model as soon as they finish.
+tasks = list(generate_tasks()) if rank == 0 else None 
+if rank == 0: 
+    if len(tasks) != len(set(tasks)): 
+        raise RuntimeError("generate_tasks() produced duplicate tasks") 
+    pending = len(tasks) 
+    print(f"Pending models: {pending}; selected: {len(tasks)}; MPI ranks: {size}") 
+task_count = comm.bcast(len(tasks) if rank == 0 else None, root=0) 
+if rank == 0: 
+    os.makedirs(os.path.join(data_path, "unified_restart"), exist_ok=True) 
+comm.Barrier() 
+local_completed = 0 
+local_failed = 0 
+opacity_ck = None 
+if size == 1 or rank != 0: 
+    started = perf_counter() 
+    opacity_ck = jdi.opannection(ck_db=ck_db, method='preweighted') 
 
-ck_db = os.path.join(os.getenv('picaso_refdata'),'opacities', 'preweighted', f'sonora_2121grid_feh{mh}_co{CtoO}.hdf5')
-opacity_ck = jdi.opannection(ck_db=ck_db, method='preweighted')
-comm.Barrier()
+if size == 1: 
+    for grav, tint, fsed in tasks: 
+        result = run(grav, tint, fsed, opacity_ck, rank) 
+        local_completed += int(result) 
+        local_failed += int(not result) 
+elif rank == 0: 
+    pending_tasks = iter(tasks) 
+    active = 0 
+    for worker in range(1, size): 
+        task = next(pending_tasks, None) 
+        comm.send(task, dest=worker, tag=1) 
+        active += int(task is not None) 
+    while active: 
+        while not comm.Iprobe(source=MPI.ANY_SOURCE, tag=2): 
+            sleep(0.05) 
+        status = MPI.Status() 
+        comm.recv(source=MPI.ANY_SOURCE, tag=2, status=status) 
+        task = next(pending_tasks, None) 
+        comm.send(task, dest=status.Get_source(), tag=1) 
+        if task is None: 
+            active -= 1 
+else: 
+    while True: 
+        task = comm.recv(source=0, tag=1) 
+        if task is None: 
+            break 
+        result = run(*task, opacity_ck, rank) 
+        local_completed += int(result) 
+        local_failed += int(not result) 
+        comm.send(result, dest=0, tag=2) 
+# end codex-written block
 
-local_completed = 0
-local_failed = 0
-
-tasks = list(generate_tasks()) if rank == 0 else None
-if rank == 0 and len(tasks) != len(set(tasks)):
-    raise RuntimeError("generate_tasks() produced duplicate tasks")
-tasks = comm.bcast(tasks, root=0)
-
-for i in range(rank, len(tasks), size):
-    grav, tint, fsed = tasks[i]
-    if opacity_ck is not None:
-        result = run(grav, tint, fsed, opacity_ck, rank)
-        if result:
-            local_completed += 1
-        else:
-            local_failed += 1
 
 completed = comm.allreduce(local_completed, op=MPI.SUM)
 failed = comm.allreduce(local_failed, op=MPI.SUM)
