@@ -112,6 +112,7 @@ def initial_guess(fname):
         else:
             nstr_upper = cvz_locs[1]
 
+    nstr_upper = 89 # this is an override for reruns
     return pressure_guess, temp_guess, nstr_upper
 
 # codex-written function; i put in each of these intermediate checks myself, this just unifies them
@@ -136,7 +137,7 @@ def generate_tasks():
             for fsed in fsed_l:
                 for semi_major in semi_major_l:
                     for grav in gravs:
-                        for tint in tints:
+                        for tint in np.flip(tints):
                             if not completed_raw(fname_from_params(grav, tint, semi_major, fsed)):
                                 yield (grav, tint, semi_major, fsed)
 
@@ -167,7 +168,7 @@ def run(grav, tint, semi_major, fsed, opacity_ck, rank=-1):
         out = None
         while not acceptable and attempt < max_attempts:
             attempt += 1
-            pressure_grid = np.logspace(np.log10(np.min(pressure_start)), np.log10(max_pressure), nlevel)
+            pressure_grid = np.logspace(np.log10(np.min(pressure_start)), np.log10(max_pressure * 4), nlevel)
             temp_guess = regrid_initial_guess(pressure_start, temperature_start, pressure_grid)
             rcb_pressure = pressure_start[nstr_upper]
             nstr_upper = min(89, np.argmin(np.abs(pressure_grid - rcb_pressure)) + 1) # account for the regrid in picking nstr_upper

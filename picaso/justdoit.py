@@ -4473,7 +4473,7 @@ class inputs():
                             gas_mmr=gas_mmr, do_virtual=do_virtual, verbose=verbose,
                             aggregates=aggregates, Df=Df, N_mon=N_mon, r_mon=r_mon, k0=k0,latent_heat=latent_heat)
             #turn on clouds for this calculation
-            self.inputs['climate']['cloudy'] = True
+            self.inputs['climate']['cloudy'] = "selfconsistent"
             #passes all the virga params 
             self.inputs['climate']['virga_kwargs'] = virga_kwargs
         
@@ -5252,7 +5252,7 @@ class inputs():
 
         #kzz treatment ? lets store a constant kz profile if it exists 
         #DO I NEED A KZZ? 
-        need_kzz = cloudy != "selfconsistent" or diseq_chem or save_all_kzz
+        need_kzz = cloudy == "selfconsistent" or diseq_chem or save_all_kzz
         if need_kzz: 
             #lets initiative a separate place to store this 
             self.inputs['atmosphere']['kzz']={}

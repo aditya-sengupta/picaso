@@ -30,8 +30,6 @@ AdiabatBundle = AdiabatBundle(
 
 bobcat_path = os.path.join(os.getenv('picaso_refdata'),'sonora_grids','bobcat')
 
-tag = "_withinversion" # or ""
-
 def _dTdp(p, t):
     grad_x, _ = did_grad_cp(np.asarray(t).item(), np.asarray(p).item(), AdiabatBundle)
     return float(grad_x) * t / p
@@ -58,8 +56,8 @@ for fsed in [1, 2, 3, 4, 8]:
             cloudy_cases[semimajor] = []
             for (k, teff) in enumerate(teffs):
                 if semimajor < np.inf:
-                    fsed_str = f"fsed{fsed}" if fsed != "nc" else "nc"
-                    fname = f"data/both_irradiated{tag}/irr_teff{teff}_grav{grav}_semimajor{semimajor:.2f}{fsed_str}.h5"
+                    fsed_str = f"f{fsed}" if fsed != "nc" else "nc"
+                    fname = f"data/unified_restart/unified_tint{teff}_grav{grav}_semimajor{semimajor:.2f}_{fsed_str}.h5"
                     with h5py.File(os.path.join(picaso_path, fname)) as f:
                         opd = np.array(f["fixed_opd"])
                         cloud_indices = np.where(np.sum(opd, axis=1) > 0)[0]
@@ -101,7 +99,7 @@ for fsed in [1, 2, 3, 4, 8]:
 
     axs[1,2].axis('off')
     axs[1,1].legend(bbox_to_anchor=(2, 1))
-    figpath = os.path.join(picaso_path, f"figures/t10/t10_vs_cloudbase{tag}_{fsed_str}.png")
+    figpath = os.path.join(picaso_path, f"figures/t10/t10_vs_cloudbase_{fsed_str}.png")
     plt.savefig(figpath, dpi=300)
     print(figpath)
     plt.close(fig)

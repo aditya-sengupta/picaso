@@ -4,7 +4,9 @@ import h5py
 import matplotlib.pyplot as plt
 import numpy as np
 from calculate_t10 import t10
+from load_diamondback import diamondback_pt  # 018b539
 from matplotlib import cm
+from matplotlib.lines import Line2D  # 018b539
 
 __refdata__ = os.environ["picaso_refdata"]
 picaso_path = os.path.dirname(__refdata__)
@@ -17,13 +19,23 @@ count_available_overall, count_all_overall = 0, 0
 for fsed in ["nc", 1, 2, 3, 4, 8]:
     fsed_str = f"f{fsed}" if fsed != "nc" else "nc"
     fig, axs = plt.subplots(2, 3, figsize=(8, 6))
-    # log_gravs = [3.25, 3.5, 4, 4.5, 5, 5.5]
-    # gravs = [17, 31, 100, 316, 1000, 3160]
     log_gravs = [3, 3.25, 3.5, 3.75, 4, 4.25, 4.5, 4.75, 5, 5.25, 5.5]
     gravs = [10, 17, 31, 56, 100, 177, 316, 562, 1000, 1778, 3160]
+
     semimajors = [0.02, 0.04, 0.13, 0.5, np.inf]
     teffs = np.arange(100, 2401, 50)
     cmap = cm.magma(np.linspace(0, 1, len(gravs) + 1))[:-1]
+    diamondback_tracks = {}  # 018b539
+    for grav in gravs:  # 018b539
+        diamondback_teffs, diamondback_t10s = [], []  # 018b539
+        for teff in teffs:  # 018b539
+            try:  # 018b539
+                pressure, temperature = diamondback_pt(teff, grav, fsed)  # 018b539
+            except FileNotFoundError:  # 018b539
+                continue  # 018b539
+            diamondback_teffs.append(teff)  # 018b539
+            diamondback_t10s.append(t10(pressure, temperature))  # 018b539
+        diamondback_tracks[grav] = (diamondback_teffs, diamondback_t10s)  # 018b539
 
     for (k, semimajor) in enumerate(semimajors):
         all_teffs = []
@@ -60,6 +72,8 @@ for fsed in ["nc", 1, 2, 3, 4, 8]:
             t = f"a = {semimajor} au" if semimajor < np.inf else "no star"
             curr_ax = axs[k // 3, k % 3]
             curr_ax.plot(teffs_this, t10s, color=c, label=f"log g = {loggrav}")
+            if semimajor == np.inf:
+                curr_ax.plot(*diamondback_tracks[grav], color=c, ls="--", lw=2)  # 018b539
             curr_ax.invert_yaxis()
             axs[1, k % 3].set_xlabel("Tint (K)")
             curr_ax.set_ylabel("T10 (K)")
@@ -84,7 +98,10 @@ for fsed in ["nc", 1, 2, 3, 4, 8]:
             logT10=np.log10(T10_table),
         )
 
-    axs[1,1].legend(fontsize="small", bbox_to_anchor=(1.2, 1.05))
+    handles, labels = axs[1, 1].get_legend_handles_labels()  # 018b539
+    handles += [Line2D([], [], color="k", ls="--", lw=2)]  # 018b539
+    labels += ["Diamondback"]  # 018b539
+    axs[1, 1].legend(handles, labels, fontsize="small", bbox_to_anchor=(1.2, 1.05))  # 018b539
     fig.delaxes(axs[1,2])
     figpath = os.path.join(picaso_path, f"figures/t10/t10_table_{fsed_str}.png")
     plt.savefig(figpath, dpi=600)

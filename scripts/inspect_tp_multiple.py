@@ -8,10 +8,10 @@ import virga.justdoit as vj
 # %%
 # tint_s = 150
 grav = 17
-semimajor = "ns"
+semimajor = np.inf
 pressure = None
-for tint in np.arange(100, 401, 50):
-    p = f"../data/unified_restart/unified_tint{tint}_grav{grav}_ns_f1.h5"
+for tint in np.arange(100, 1601, 50):
+    p = f"../data/unified_restart/unified_tint{tint}_grav{grav}_ns_f8.h5"
     if os.path.exists(p):
         with h5py.File(p) as f:
             nstr_upper_init = int(f.attrs["nstr_upper_init"])

@@ -207,7 +207,7 @@ def update_clouds_selfconsistent(bundle, opacityclass, CloudParameters, Atmosphe
     taudif_tol = 0.4 * np.max(0.5 * (opd_clmt + opd_prev_cld_step))
     if verbose:
         print("Doing clouds: Max TAUCLD diff is", taudif, " Tau tolerance is ", taudif_tol)
-    CloudParameters = CloudParameters._replace(OPD=opd_cld_climate,G0=g0_cld_climate,W0=w0_cld_climate,cld_out=cld_out)
+    CloudParameters = CloudParameters._replace(OPD=opd_cld_climate,G0=g0_cld_climate,W0=w0_cld_climate)
     bundle.clouds(df=df_cld,**hole_kwargs)
     return cld_out, df_cld, taudif, taudif_tol, CloudParameters
 
