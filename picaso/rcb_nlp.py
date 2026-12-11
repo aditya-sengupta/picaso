@@ -144,9 +144,29 @@ class FluxResidual:
         self._cache_key, self._cache_val = key, r
         return r.copy()
 
-    def jacobian(self, T, eps=1e-4, min_step=3.0):
-        """Forward-difference dr/dT (nlevel x nlevel), perturbation max(eps*T, min_step) as in t_start."""
+    def jacobian(self, T, eps=1e-4, min_step=3.0, method=None):
+        """
+        dr/dT (nlevel x nlevel).
+        method='fd' (default unless self.jacobian_method is set): forward difference with
+            perturbation max(eps*T, min_step), as in t_start; nlevel+1 get_fluxes calls.
+        method='analytic': exact, from flux_jacobian.thermal_flux_jacobian (the visible part is
+            frozen here anyway, so only the thermal branch contributes).
+        """
+        method = method or getattr(self, 'jacobian_method', 'fd')
         T = np.asarray(T, dtype=float)
+        if method == 'analytic':
+            from .flux_jacobian import thermal_flux_jacobian
+            Jlev, Jmid = thermal_flux_jacobian(
+                self.Atmosphere, self.OpacityWEd, self.OpacityNoEd, self.ScatteringPhase, self.Disco,
+                self.Opagrid, T=T, do_holes=self.do_holes, fhole=self.fhole or 0.0,
+                hole_OpacityWEd=self.holes[0], hole_OpacityNoEd=self.holes[1],
+                nblocks=getattr(self, 'jacobian_nblocks', 1))
+            J = np.empty((self.nlevel, self.nlevel))
+            J[0] = Jlev[0]
+            J[1:] = Jmid[:-1]
+            return self.rfaci * J / self.norm
+        if method != 'fd':
+            raise ValueError(method)
         r0 = self(T)
         J = np.empty((self.nlevel, self.nlevel))
         for k in range(self.nlevel):
@@ -322,6 +342,38 @@ def _make_subadiabatic_pnorm(p=2):
     return obj
 
 
+class FluxPenaltyObjective:
+    """
+    base objective + lam * sum_k (1 - c_{l(k)})^2 r_k(T)^2
+
+    Pushes the radiative rows toward r = 0 (a root, as t_start does) instead of anywhere in
+    the +-flux_tol band, and rewards c -> 1 in convective layers (where r is large).
+    The gradient needs the flux Jacobian; `value` does not, so line-search trial points cost
+    one get_fluxes call, not N.
+    """
+
+    def __init__(self, lam, base='weighted_sq'):
+        self.lam = lam
+        self.base = OBJECTIVES[base] if isinstance(base, str) else base
+
+    def value(self, nlp, x):
+        N = nlp.N
+        r = nlp.fr(np.exp(x[:N]))
+        m = 1 - x[N:][nlp.layer_of_row]
+        return self.base(nlp, x)[0] + self.lam * np.sum(m**2 * r**2)
+
+    def __call__(self, nlp, x):
+        N = nlp.N
+        f, g = self.base(nlp, x)
+        g = g.copy()
+        r = nlp.fr(np.exp(x[:N]))
+        m = 1 - x[N:][nlp.layer_of_row]
+        f = f + self.lam * np.sum(m**2 * r**2)
+        g[:N] += 2 * self.lam * (m**2 * r) @ nlp._flux_jacobian_lnT(x[:N])
+        np.add.at(g, N + nlp.layer_of_row, -2 * self.lam * m * r**2)
+        return f, g
+
+
 OBJECTIVES = {
     'weighted_sq': _objective_weighted_sq,      # sum w_i c_i^2, w_i ∝ Δln P_i (grid-independent)
     'sq': _objective_sq,                        # the CVXPY-workshop toy objective
@@ -427,6 +479,8 @@ class RCNLP:
 
     # ---------------- cyipopt interface ----------------
     def objective(self, x):
+        if hasattr(self.objective_fn, 'value'):
+            return self.objective_fn.value(self, x)
         return self.objective_fn(self, x)[0]
 
     def gradient(self, x):
@@ -609,3 +663,59 @@ class RCNLP:
                                                          + np.maximum(self.constraint_bounds()[0] - info['g'], 0))))
         out.update(extra)
         return out
+
+
+# ---------------------------------------------------------------------------------------
+# Fixed-RCB radiative root (t_start-like), for building reference points
+# ---------------------------------------------------------------------------------------
+
+def convective_from_top(T, P, n1, adiabat):
+    """
+    Rebuild levels n1+1..N-1 from T[n1] downward exactly as climate.profile does:
+    T_{j+1} = T_j (P_{j+1}/P_j)^grad_ad(T_j, sqrt(P_j P_{j+1})) for layers j >= n1.
+    """
+    T = np.array(T, dtype=float)
+    for j in range(n1, len(P) - 1):
+        g = float(adiabat(T[j], np.sqrt(P[j] * P[j + 1])))
+        T[j + 1] = T[j] * (P[j + 1] / P[j]) ** g
+    return T
+
+
+def newton_radiative_root(fr, adiabat, T0, n1, tol=1e-10, max_iter=40, fd_rel=1e-6, verbose=False):
+    """
+    Solve r_k(T) = 0 for the radiative rows k = 0..n1 (layers 0..n1-1) in the n1+1 unknowns
+    T[0..n1], with layers n1.. convective (convective_from_top). This is the square system
+    t_start solves for nstr[1] = n1, but driven to a root instead of stopping at |r| < 5e-3.
+    Forward-difference Jacobian (relative step fd_rel), Newton with backtracking.
+    Returns (T, info).
+    """
+    P = fr.pressure
+    u = np.array(T0[:n1 + 1], dtype=float)
+    full = lambda u_: convective_from_top(np.concatenate([u_, T0[n1 + 1:]]), P, n1, adiabat)
+    res = lambda u_: fr(full(u_))[:n1 + 1]
+    r = res(u)
+    hist = [float(np.max(np.abs(r)))]
+    for it in range(max_iter):
+        if hist[-1] < tol:
+            break
+        J = np.empty((n1 + 1, n1 + 1))
+        for k in range(n1 + 1):
+            du = fd_rel * u[k]
+            up = u.copy(); up[k] += du
+            J[:, k] = (res(up) - r) / du
+        step = np.linalg.solve(J, -r)
+        step *= min(1.0, 0.3 / np.max(np.abs(step / u)))   # at most 30% change per level
+        alpha = 1.0
+        while True:
+            u_new = u + alpha * step
+            r_new = res(u_new)
+            if np.max(np.abs(r_new)) < (1 - 1e-4 * alpha) * hist[-1] or alpha < 1e-6:
+                break
+            alpha *= 0.5
+        u, r = u_new, r_new
+        hist.append(float(np.max(np.abs(r))))
+        if verbose:
+            print(f"  newton {it}: max|r| = {hist[-1]:.2e} (alpha {alpha:g})")
+        if alpha < 1e-6:
+            break
+    return full(u), dict(max_abs_r=hist[-1], history=hist, iterations=len(hist) - 1)

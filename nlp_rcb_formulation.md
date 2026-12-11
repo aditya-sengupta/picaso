@@ -1,64 +1,54 @@
-# RCNLP: current formulation (frozen opacities)
+# The NLP for radiative-convective equilibrium
 
-What `picaso/rcb_nlp.py::RCNLP` solves, with the settings used in `scripts/free_rcb/nlp_fixed_point.py`
-(`--binary 1e-4`).
+This is what `picaso/rcb_nlp.py::RCNLP` solves. Terminology follows PICASO 3.0 (Mukherjee et al. 2023) and PICASO 4.0 (Mang et al. 2026). Results are in `nlp_rcb_progress.md`.
 
-## Grid and variables
+## Setup
 
-- Levels $k = 0,\dots,N-1$ ($N = 91$, top to bottom) at fixed pressures $P_k$.
-- Layers $i = 0,\dots,N-2$, where layer $i$ lies between levels $i$ and $i+1$.
-- Variables ($2N-1 = 181$):
-  - $y_k = \ln T_k$, the log level temperatures;
-  - $c_i \in [0,1]$, the convective indicator of layer $i$ (0 radiative, 1 convective).
-
-## Derived quantities
-
-$$\nabla_i = \frac{y_{i+1}-y_i}{\ln P_{i+1}-\ln P_i},\qquad
-\nabla_{\mathrm{ad},i} = G\!\left(\bar T_i, \bar P_i\right),\quad
-\bar T_i = \tfrac12(T_i+T_{i+1}),\ \ \bar P_i = \sqrt{P_i P_{i+1}}$$
-
-$G$ is the bicubic spline through the $(\log T, \log P)$ adiabat table (`AdiabatSpline`). It is clamped to the table edges.
-
-The flux residual (`FluxResidual`) uses $t_\mathrm{start}$'s layout, normalized by $\sigma T_\mathrm{eff}^4$:
-
-$$r_0 = \frac{F^{\mathrm{net}}_{\mathrm{level}\,0}(T)}{\sigma T_\mathrm{eff}^4},\qquad
-r_k = \frac{F^{\mathrm{net}}_{\mathrm{mid}\,(k-1)}(T)}{\sigma T_\mathrm{eff}^4}\ \ (k\ge1),\qquad
-F^{\mathrm{net}} = r_{\mathrm{faci}}F_\mathrm{IR}(T) + r_{\mathrm{facv}}F_\mathrm{vis} - \sigma T_\mathrm{eff}^4$$
-
-The opacities and chemistry are computed once, at the starting profile, and then held fixed. $F_\mathrm{vis}$ is also fixed at its starting value, as in $t_\mathrm{start}$. The Jacobian $\partial r/\partial y$ is the forward difference used by $t_\mathrm{start}$: a step of $\max(10^{-4}T_k, 3\,\mathrm K)$ per level, which costs $N$ `get_fluxes` calls.
-
-Each residual row is assigned a layer by $\ell(0) = 0$ and $\ell(k) = k-1$. Layer weights are $w_i = \Delta\ln P_i / \sum_j \Delta\ln P_j$.
+- **Grid.** Levels k = 0..N−1 (N = 91, from top to bottom) at fixed pressures Pₖ. Layer i lies between levels i and i+1.
+- **Variables.**
+  - yₖ = ln Tₖ, the T(P) profile at the levels.
+  - cᵢ ∈ [0, 1], a *convective indicator* for each layer: 0 means radiative, 1 means convective. The RCB is the first layer with cᵢ > 0.5.
+- **Lapse rate:** ∇ᵢ = dlnT/dlnP = (yᵢ₊₁ − yᵢ) / (ln Pᵢ₊₁ − ln Pᵢ).
+- **Local adiabatic lapse rate:** ∇ad,ᵢ is interpolated from the precomputed H/He grid.
+  - Default: `AdiabatBilinear` evaluated at the upper level (Tᵢ, √(PᵢPᵢ₊₁)). This is how PICASO forces convective layers to follow the adiabat.
+  - Alternative: `AdiabatSpline` at the layer mean (smooth, but it doesn't match PICASO exactly).
+- **Flux imbalance:** rₖ = (net radiative flux − σTeff⁴) / σTeff⁴.
+  - rₖ is evaluated at the top level and at each layer midpoint, in `t_start`'s layout. Row k belongs to layer ℓ(k), with ℓ(0) = 0 and ℓ(k) = k − 1.
+  - Chemistry and correlated-k opacities are held fixed at the initial guess, as within `t_start`.
+- **Layer weights:** wᵢ = Δln Pᵢ / Σ Δln P.
 
 ## Problem
 
-$$\min_{y,\,c}\ \ \sum_{i=0}^{N-2} w_i\, c_i^2$$
+minimize   Σᵢ wᵢ cᵢ²   (+ λ Σₖ (1 − c_ℓ(k))² rₖ²   if `FluxPenaltyObjective(λ)`)
 
 subject to
 
-| block | rows | constraint | value used |
-|---|---|---|---|
-| (S) Schwarzschild | $N-1$ | $\nabla_i - \nabla_{\mathrm{ad},i} \le s_S$ | $s_S = 3\times10^{-3}$ |
-| (M) monotone indicators | $N-2$ | $c_{i+1} - c_i \ge 0$ | |
-| (F) radiative balance | $N$ | $-\varepsilon_F \le (1-c_{\ell(k)})\,r_k \le \varepsilon_F$ | $\varepsilon_F = 5\times10^{-3}$ |
-| (A) convective = adiabatic | $N-1$ | $c_i\,(\nabla_{\mathrm{ad},i} - \nabla_i) \le \varepsilon_A$ | $\varepsilon_A = 10^{-3}$ |
-| (B) binary indicators | $N-1$ | $c_i\,(1-c_i) \le \varepsilon_B$ | $\varepsilon_B = 10^{-4}$ |
-| (Sm) smoothness, optional | $N-2$ | $\lvert y_{k+2} - 2y_{k+1} + y_k\rvert \le s$ | off |
+| constraint | meaning | default |
+|---|---|---|
+| ∇ᵢ − ∇ad,ᵢ ≤ s | no layer unstable against convection (superadiabatic) | s = 0 with the bilinear adiabat |
+| cᵢ₊₁ ≥ cᵢ | convective below, radiative above (no detached convective zone) | on |
+| \|(1 − c_ℓ(k)) rₖ\| ≤ ε_F | radiative layers within PICASO's tolerance of flux difference from σTeff⁴ | ε_F = 5e-3 |
+| cᵢ (∇ad,ᵢ − ∇ᵢ) ≤ ε_A | convective layers follow the local adiabatic lapse rate | ε_A = 1e-3 |
+| c₀ = 0, c_N−2 = 1 | radiative top layer, convective bottom layer | on |
+| T_min ≤ Tₖ ≤ 10⁴ K, 0 ≤ cᵢ ≤ 1 | bounds | |
 
-and bounds
+Options:
+- `binary_tol=ε`: cᵢ(1 − cᵢ) ≤ ε.
+- `slack_scales_with_c`: the stability bound becomes ∇ − ∇ad ≤ s·cᵢ.
+- `smoothness`: a bound on Δ²ln T.
+- `allow_detached`: drops the ordering constraint.
 
-$$\ln T_\mathrm{min} \le y_k \le \ln(10^4\,\mathrm K),\qquad 0 \le c_i \le 1,\qquad c_0 = 0,\qquad c_{N-2} = 1.$$
+The first objective term pushes the RCB as deep as possible, mirroring PICASO's recommendation to "start with a deeper guess for the radiative-convective boundary." The penalty term asks for an exact root of the flux imbalance rather than any point inside the tolerance.
 
-Solver: IPOPT through cyipopt, with a limited-memory (L-BFGS) Hessian. All constraint Jacobians are analytic except $\partial r/\partial y$.
+## Solver
 
-## Under review: squared-residual penalty
+- IPOPT through cyipopt, with a limited-memory Hessian.
+- All constraint derivatives are analytic except ∂r/∂y. That is PICASO's Jacobian A_ij, computed by default by perturbing each level's temperature and recomputing the net radiative fluxes (N flux calls, about 3.5 s). With `jacobian_method = 'analytic'` it is exact and takes about 0.2 s (`picaso/flux_jacobian.py`).
 
-Add a penalty on the radiative rows' residuals to the objective:
+## Reference solution: fixed-RCB root
 
-$$\min_{y,\,c}\ \ \sum_i w_i c_i^2 \;+\; \lambda \sum_{k=0}^{N-1} (1-c_{\ell(k)})^2\, r_k(T)^2$$
+`newton_radiative_root(fr, adiabat, T0, n₁)` is PICASO's iterative scheme with the RCB held at layer n₁:
+- Newton-Raphson on r₀..r_n₁ = 0 for T₀..T_n₁.
+- Levels below n₁ are forced to follow the local adiabatic lapse rate, Tⱼ₊₁ = Tⱼ(Pⱼ₊₁/Pⱼ)^∇ad (`convective_from_top`).
 
-Points to weigh:
-
-1. **Without it the objective is flat in $y$.** With (B) active the indicators are pinned at 0 or 1, so nothing in the objective depends on temperature. $T$ is then fixed only by (F)'s band, which barely constrains the optically thin upper layers: the residual changes by about $2\times10^{-4}$ per unit of $\ln T$ at level 0, versus about $10$ at level 77.
-2. **$\lambda$ trades boundary depth against flux balance.** Moving the boundary up one layer lowers the first term by $w_i \approx 0.01$. At PICASO's solution the penalty sum $\sum r_k^2$ is about $10^{-4}$. If $\lambda$ is too large, the optimizer can move the boundary up to improve the balance. That is the RCB-46-versus-73 effect from the write-up. If the first term should strictly dominate, $\lambda\cdot\Delta(\sum r^2)$ has to stay below about $0.01$ for any one-layer move.
-3. **Curvature.** The penalty's Hessian is close to $2\lambda J^\top J$, with condition number about $10^{12}$, the square of the Jacobian's $10^6$. L-BFGS will converge slowly along the top-of-atmosphere direction. We already compute $J$, so the Gauss–Newton Hessian could be passed to IPOPT exactly; for the constraints, the limited-memory approximation would stay.
-4. **Alternative: two phases.** Use the NLP only to choose the indicators. Then round $c$ and solve $r_k = 0$ on the radiative rows with the boundary held fixed, which is a square Newton system like $t_\mathrm{start}$'s. This keeps the deep-boundary objective lexicographic, at the cost of no longer being a single solve.
+It is iterated to |r| ~ 1e-11 instead of stopping at 5e-3. The roots at PICASO's RCB, and at RCBs shifted from it, are the reference points for the optimality checks.

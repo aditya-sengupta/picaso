@@ -10,6 +10,19 @@ from .fluxes import get_reflected_1d,get_thermal_1d
 #from .fluxes import get_thermal_1d_newclima, get_thermal_1d_gfluxi,get_reflected_1d_gfluxv #deprecated
 from .atmsetup import ATMSETUP
 from .optics import compute_opacity
+from .flux_jacobian import jacobian_context, jacobian_from_context
+
+# How t_start builds its Newton-Raphson Jacobian A_ij.
+#   'fd'       : (default) one get_fluxes call per perturbed radiative level.
+#   'analytic' : with opacities fixed the thermal net flux is linear in the Planck source, so the
+#                perturbed fluxes are F_old + J @ (T_perturbed - T_old), with J the exact
+#                d(flux)/dT from flux_jacobian.thermal_flux_jacobian (computed once per iteration).
+#                The convective-layer rebuild and del_t are unchanged.
+# These are read at run time by `profile` (plain Python), which passes t_start a
+# `jacobian_context` (None for 'fd'). t_start itself is nopython and cached, so it must not read
+# module globals that change at run time.
+JACOBIAN_METHOD = 'fd'
+JACOBIAN_NBLOCKS = 1  # >1: wavenumber blocks in parallel numba threads (analytic only)
 from .disco import compress_thermal
 from .deq_chem import get_quench_levels
 from .clouds import update_clouds
@@ -806,7 +819,8 @@ def t_start(nofczns,nstr,convergence_criteria,#
             save_profile, all_profiles, 
             fhole=None, hole_OpacityWEd=None,hole_OpacityNoEd=None, 
             verbose=1, do_holes=None, 
-            moist = False, egp_stepmax = False):
+            moist = False, egp_stepmax = False,
+            jacobian_context=None, jacobian_nblocks=1):
     """
     Module to iterate on the level TP profile to make the Net Flux as close to 0.
     Opacities/chemistry are not updated while iterating in this module.
@@ -985,6 +999,10 @@ def t_start(nofczns,nstr,convergence_criteria,#
         temp_old= temp.copy() 
         flux_net_old = flux_net_ir.copy() #fnetip
         flux_net_midpt_old= flux_net_ir_layer.copy()  #fmip
+        if jacobian_context is not None:
+            # exact d(flux)/dT at fixed opacities (see flux_jacobian.py); replaces the
+            # per-level get_fluxes calls in the Jacobian loop below
+            jac_lev, jac_mid = jacobian_from_context(temp_old, jacobian_context, jacobian_nblocks)
 
         nao = n_top_r
         n_total = 0#0 #ntotl
@@ -1166,22 +1184,28 @@ def t_start(nofczns,nstr,convergence_criteria,#
                 #        DTAU_OG_clear , TAU_OG_clear , W0_OG_clear, COSB_OG_clear , W0_no_raman_clear, do_holes=True) #false for reflected, True for thermal
                 
                 Atmosphere=replace_temp(Atmosphere,temp)
-                if do_holes == True:
-                    flux_net_v_layer_full, flux_net_v_full, flux_plus_v_full, flux_minus_v_full , flux_net_ir_layer_full, flux_net_ir_full, flux_plus_ir_full, flux_minus_ir_full = get_fluxes(Atmosphere, OpacityWEd, OpacityNoEd,ScatteringPhase,
-                                Disco,Opagrid, F0PI, compute_reflected, compute_thermal, 
-                                do_holes=do_holes,fhole=fhole, hole_OpacityWEd=hole_OpacityWEd,hole_OpacityNoEd=hole_OpacityNoEd)
+                if jacobian_context is not None:
+                    # exact: the thermal flux is linear in B(T) at fixed opacities
+                    d_temp = temp - temp_old
+                    flux_net_ir = flux_net_old + jac_lev @ d_temp
+                    flux_net_ir_layer = flux_net_midpt_old + jac_mid @ d_temp
+                else:
+                    if do_holes == True:
+                        flux_net_v_layer_full, flux_net_v_full, flux_plus_v_full, flux_minus_v_full , flux_net_ir_layer_full, flux_net_ir_full, flux_plus_ir_full, flux_minus_ir_full = get_fluxes(Atmosphere, OpacityWEd, OpacityNoEd,ScatteringPhase,
+                                    Disco,Opagrid, F0PI, compute_reflected, compute_thermal, 
+                                    do_holes=do_holes,fhole=fhole, hole_OpacityWEd=hole_OpacityWEd,hole_OpacityNoEd=hole_OpacityNoEd)
 
-                else:                
-                    flux_net_v_layer_full, flux_net_v_full, flux_plus_v_full, flux_minus_v_full , flux_net_ir_layer_full, flux_net_ir_full, flux_plus_ir_full, flux_minus_ir_full = get_fluxes(Atmosphere, OpacityWEd, OpacityNoEd,ScatteringPhase,
-                                Disco,Opagrid, F0PI, compute_reflected, compute_thermal)
-             
+                    else:                
+                        flux_net_v_layer_full, flux_net_v_full, flux_plus_v_full, flux_minus_v_full , flux_net_ir_layer_full, flux_net_ir_full, flux_plus_ir_full, flux_minus_ir_full = get_fluxes(Atmosphere, OpacityWEd, OpacityNoEd,ScatteringPhase,
+                                    Disco,Opagrid, F0PI, compute_reflected, compute_thermal)
+                 
 
-                # extract ir fluxes
+                    # extract ir fluxes
 
-                flux_net_ir_layer = flux_net_ir_layer_full[:] #fmneti
-                flux_net_ir = flux_net_ir_full[:]     #fneti
-                flux_plus_ir = flux_plus_ir_full[:,:]  
-                flux_minus_ir = flux_minus_ir_full[:,:]
+                    flux_net_ir_layer = flux_net_ir_layer_full[:] #fmneti
+                    flux_net_ir = flux_net_ir_full[:]     #fneti
+                    flux_plus_ir = flux_plus_ir_full[:,:]  
+                    flux_minus_ir = flux_minus_ir_full[:,:]
 
      
                 
@@ -2636,6 +2660,14 @@ def profile(bundle, nofczns, nstr, temp, pressure,
     ## begin bigger loop which gets opacities
     for iii in range(itmx):
 
+        if JACOBIAN_METHOD == 'analytic':
+            jac_ctx = jacobian_context(Atmosphere, OpacityWEd, OpacityNoEd, ScatteringPhase, Disco, Opagrid,
+                                       do_holes=do_holes, fhole=fhole,
+                                       hole_OpacityWEd=OpacityWEd_clear if do_holes == True else None,
+                                       hole_OpacityNoEd=OpacityNoEd_clear if do_holes == True else None)
+        else:
+            jac_ctx = None
+
         if do_holes == True:
             temp, dtdp, all_profiles,  flux_net_ir_layer,flux_net_v_layer, flux_plus_ir_attop = t_start(
                 nofczns,nstr,convergence_criteria, rfaci, rfacv, tidal,
@@ -2643,14 +2675,16 @@ def profile(bundle, nofczns, nstr, temp, pressure,
                 F0PI,
                 save_profile, all_profiles, 
                 verbose=verbose, moist = moist, egp_stepmax = egp_stepmax, 
-                do_holes=do_holes, fhole=fhole, hole_OpacityWEd=OpacityWEd_clear,hole_OpacityNoEd=OpacityNoEd_clear)
+                do_holes=do_holes, fhole=fhole, hole_OpacityWEd=OpacityWEd_clear,hole_OpacityNoEd=OpacityNoEd_clear,
+                jacobian_context=jac_ctx, jacobian_nblocks=JACOBIAN_NBLOCKS)
         else:
             temp, dtdp, all_profiles,  flux_net_ir_layer,flux_net_v_layer, flux_plus_ir_attop = t_start(
                     nofczns,nstr,convergence_criteria, rfaci, rfacv, tidal,
                     Atmosphere, OpacityWEd, OpacityNoEd,ScatteringPhase, Disco,Opagrid, AdiabatBundle,
                     F0PI,
                     save_profile, all_profiles, 
-                    verbose=verbose, moist = moist, egp_stepmax = egp_stepmax)
+                    verbose=verbose, moist = moist, egp_stepmax = egp_stepmax,
+                    jacobian_context=jac_ctx, jacobian_nblocks=JACOBIAN_NBLOCKS)
         
         ### 1) ALWAYS UPDATE PT, CHEM, OPACITIES
         bundle.add_pt( temp, pressure)
