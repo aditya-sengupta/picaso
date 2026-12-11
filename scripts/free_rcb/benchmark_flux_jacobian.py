@@ -11,7 +11,7 @@ warnings.filterwarnings('ignore')
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 import numpy as np
 import numba
-from nlp_fixed_point import load_restart, build
+from reference_models import load_restart, build
 
 
 def central_fd(fr, T, h=1e-2):

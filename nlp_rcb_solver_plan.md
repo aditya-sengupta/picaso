@@ -16,7 +16,7 @@ Work in a new module, `picaso/rcb_nlp.py`, without changing `t_start`, `profile`
 
 1. **Flux imbalance.** Use `t_start`'s per-layer net radiative flux minus σTeff⁴, with chemistry and correlated-k opacities held fixed, as `t_start` does. Its Jacobian is `t_start`'s A_ij.
 2. **Adiabatic lapse rate** from the same precomputed H/He grid.
-3. **The NLP** (`RCNLP`), solved with IPOPT through cyipopt.
+3. **The NLP:** originally per-layer convective indicators (`RCNLP`, now removed); now the continuous RCB pressure formulation (`RCBPressureSystem`), solved in reduced space.
 4. **Outer loop:** update chemistry and opacities at the new T(P) and re-solve, as `profile` does between `t_start` calls.
 5. **Entry point** `inputs.climate_nlp()`, returning the same outputs as `climate()`. This needs a shared `_climate_setup` helper split out of `climate()`.
 
@@ -26,13 +26,15 @@ Work in a new module, `picaso/rcb_nlp.py`, without changing `t_start`, `profile`
 |---|---|
 | Flux imbalance (`FluxResidual`) | Done. It matches PICASO's convergence check on converged models. |
 | Adiabatic lapse rate | Done. Plan changed: the first smooth spline didn't match PICASO, so the default is now `AdiabatBilinear`, an exact copy of `did_grad_cp`, evaluated where PICASO evaluates it. |
-| `RCNLP` and optimality checks | Done. It finds the RCB only from a deep initial guess, and not exactly in every model. |
+| Indicator NLP (`RCNLP`) and optimality checks | Done, then removed: it can't select the RCB (see progress §2). |
+| Continuous RCB pressure (`RCBPressureSystem`) | Works: in reduced space it finds PICASO's RCB exactly in both models. Full-space IPOPT is unreliable (3/6 starts). |
 | Squared-flux penalty, fixed-RCB Newton root | Done. Locally optimal points aren't unique (see progress). |
-| Outer chemistry/opacity loop | Not started |
+| Chemistry/opacity updates | Done, in a single reduced-space solve (`solve_rce`): chemistry at every iterate, Broyden-corrected Jacobian. 3–20× faster than `climate()`; same RCB at 1000 K and 2000 K, one layer shallower at 1500 K; wrong where PICASO has a detached zone. The exact opacity term in the Jacobian is in progress. |
 | `_climate_setup` / `climate_nlp` | Not started |
 | Cold start from an isothermal guess | Not started |
 | Faster Jacobian (exact, using linearity in the Planck function) | Done, opt-in, also in `t_start` (`climate.JACOBIAN_METHOD`): the Jacobian is about 20× faster and exact, and full `climate()` runs are 2–2.7× faster. |
-| Detached convective zones, irradiated planets, clouds | Not started |
+| Detached convective zones | Not started; the main gap (700 K and 400 K benchmarks) |
+| Irradiated planets, clouds | Not started |
 
 ## Environment
 

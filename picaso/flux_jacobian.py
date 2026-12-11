@@ -320,3 +320,362 @@ def jacobian_from_context(T, ctx, nblocks):
         Jlev = (1 - f) * Jlev + f * Jl_c
         Jmid = (1 - f) * Jmid + f * Jm_c
     return Jlev, Jmid
+
+
+# ============================================================================================
+# Full Jacobian: source (Planck) terms plus the temperature dependence of the optical
+# properties (dtau, w0, cosb) from the chemistry/opacity tables
+# ============================================================================================
+@njit(cache=True)
+def _tri_solve_multi(A, B, C, D):
+    """fluxes.tri_diag_solve with several right-hand sides D (L x m), same elimination order."""
+    L, m = D.shape
+    AS = np.zeros(L)
+    DS = np.zeros((L, m))
+    AS[L - 1] = A[L - 1] / B[L - 1]
+    for j in range(m):
+        DS[L - 1, j] = D[L - 1, j] / B[L - 1]
+    for i in range(L - 2, -1, -1):
+        x = 1.0 / (B[i] - C[i] * AS[i + 1])
+        AS[i] = A[i] * x
+        for j in range(m):
+            DS[i, j] = (D[i, j] - C[i] * DS[i + 1, j]) * x
+    X = np.zeros((L, m))
+    for j in range(m):
+        X[0, j] = DS[0, j]
+    for i in range(1, L):
+        for j in range(m):
+            X[i, j] = DS[i, j] - AS[i] * X[i - 1, j]
+    return X
+
+
+@njit(cache=True)
+def _jac_full_one_wavelength(dt, w0, cb, Bv, dB, Ddt, Dw0, Dcb, p0, p1, ubar1, ang_w, sr,
+                             Jlev, Jmid, scale):
+    """
+    Add  scale * d(F_net)/dT  for one wavenumber and correlated-k point, by forward-mode
+    differentiation of fluxes.get_thermal_1d (hard_surface = 0, calc_type = 1) with respect to
+    every level temperature T_k, including the optical properties' temperature dependence.
+
+    dt, w0, cb : (nlay,) optical depth, single-scattering albedo, asymmetry
+    Bv, dB     : (nlevel,) integrated Planck function and its T-derivative at the levels
+    Ddt, Dw0, Dcb : (nlay, 2) d(property of layer i)/dT_i ([:, 0]) and /dT_{i+1} ([:, 1])
+
+    Every layer-local tangent is stored as (nlay, 2): column c of layer i is level i + c.
+    With Ddt = Dw0 = Dcb = 0 this reproduces _jac_one_wavelength.
+    """
+    nlay = dt.shape[0]
+    N = nlay + 1
+    L = 2 * nlay
+    twopi = 2.0 * PI
+    mu = MU1
+
+    # ---------------- layer quantities and their tangents (nlay, 2)
+    g1 = 2.0 - w0 * (1 + cb)
+    g2 = w0 * (1 - cb)
+    lam = np.sqrt(g1**2 - g2**2)
+    gam = (g1 - lam) / g2
+    gpg = 1.0 / (g1 + g2)
+    lt = lam * dt
+    ex = np.minimum(lt, 35.0)
+    ep = np.exp(ex)
+    em = 1.0 / ep
+    epm = np.exp(0.5 * ex)
+    emm = 1.0 / epm
+    b0 = Bv[:-1].copy()
+    b1 = (Bv[1:] - Bv[:-1]) / dt
+
+    g1_d = np.zeros((nlay, 2)); g2_d = np.zeros((nlay, 2)); lam_d = np.zeros((nlay, 2))
+    gam_d = np.zeros((nlay, 2)); gpg_d = np.zeros((nlay, 2)); ex_d = np.zeros((nlay, 2))
+    ep_d = np.zeros((nlay, 2)); em_d = np.zeros((nlay, 2)); epm_d = np.zeros((nlay, 2))
+    emm_d = np.zeros((nlay, 2)); b0_d = np.zeros((nlay, 2)); b1_d = np.zeros((nlay, 2))
+    for i in range(nlay):
+        b0_d[i, 0] = dB[i]
+        for c in range(2):
+            g1_d[i, c] = -Dw0[i, c] * (1 + cb[i]) - w0[i] * Dcb[i, c]
+            g2_d[i, c] = Dw0[i, c] * (1 - cb[i]) - w0[i] * Dcb[i, c]
+            lam_d[i, c] = (g1[i] * g1_d[i, c] - g2[i] * g2_d[i, c]) / lam[i]
+            gam_d[i, c] = ((g1_d[i, c] - lam_d[i, c]) * g2[i] - (g1[i] - lam[i]) * g2_d[i, c]) / g2[i]**2
+            gpg_d[i, c] = -(g1_d[i, c] + g2_d[i, c]) * gpg[i]**2
+            ex_d[i, c] = (lam_d[i, c] * dt[i] + lam[i] * Ddt[i, c]) if lt[i] < 35.0 else 0.0
+            ep_d[i, c] = ep[i] * ex_d[i, c]
+            em_d[i, c] = -em[i] * ex_d[i, c]
+            epm_d[i, c] = 0.5 * epm[i] * ex_d[i, c]
+            emm_d[i, c] = -0.5 * emm[i] * ex_d[i, c]
+            dBc = -dB[i] if c == 0 else dB[i + 1]
+            b1_d[i, c] = dBc / dt[i] - b1[i] * Ddt[i, c] / dt[i]
+
+    gm = gpg - mu
+    cpu = twopi * mu * (b0 + b1 * gpg)
+    cmu = twopi * mu * (b0 - b1 * gpg)
+    cpd = twopi * mu * (b0 + b1 * dt + b1 * gpg)
+    cmd = twopi * mu * (b0 + b1 * dt - b1 * gpg)
+    a1 = twopi * (b0 + b1 * gm)
+    a2 = twopi * b1
+    s1 = twopi * (b0 - b1 * gm)
+    s2 = twopi * b1
+    cpu_d = np.zeros((nlay, 2)); cmu_d = np.zeros((nlay, 2)); cpd_d = np.zeros((nlay, 2))
+    cmd_d = np.zeros((nlay, 2)); a1_d = np.zeros((nlay, 2)); a2_d = np.zeros((nlay, 2))
+    s1_d = np.zeros((nlay, 2)); s2_d = np.zeros((nlay, 2))
+    for i in range(nlay):
+        for c in range(2):
+            bg = b1_d[i, c] * gpg[i] + b1[i] * gpg_d[i, c]
+            bt = b1_d[i, c] * dt[i] + b1[i] * Ddt[i, c]
+            cpu_d[i, c] = twopi * mu * (b0_d[i, c] + bg)
+            cmu_d[i, c] = twopi * mu * (b0_d[i, c] - bg)
+            cpd_d[i, c] = twopi * mu * (b0_d[i, c] + bt + bg)
+            cmd_d[i, c] = twopi * mu * (b0_d[i, c] + bt - bg)
+            bm = b1_d[i, c] * gm[i] + b1[i] * gpg_d[i, c]
+            a1_d[i, c] = twopi * (b0_d[i, c] + bm)
+            a2_d[i, c] = twopi * b1_d[i, c]
+            s1_d[i, c] = twopi * (b0_d[i, c] - bm)
+            s2_d[i, c] = twopi * b1_d[i, c]
+
+    e1 = ep + gam * em
+    e2 = ep - gam * em
+    e3 = gam * ep + em
+    e4 = gam * ep - em
+    e1_d = ep_d + gam_d * em.reshape(-1, 1) + gam.reshape(-1, 1) * em_d
+    e2_d = ep_d - gam_d * em.reshape(-1, 1) - gam.reshape(-1, 1) * em_d
+    e3_d = gam_d * ep.reshape(-1, 1) + gam.reshape(-1, 1) * ep_d + em_d
+    e4_d = gam_d * ep.reshape(-1, 1) + gam.reshape(-1, 1) * ep_d - em_d
+
+    rho = p0 / (p1 - p0)
+    tau_top = dt[0] * rho
+
+    # ---------------- tridiagonal system values and tangents (columns are level indices)
+    A = np.zeros(L); Bm = np.zeros(L); C = np.zeros(L); D = np.zeros(L)
+    A_d = np.zeros((L, N)); B_d = np.zeros((L, N)); C_d = np.zeros((L, N)); D_d = np.zeros((L, N))
+    ett = np.exp(-tau_top / mu)
+    Bm[0] = gam[0] + 1.0
+    C[0] = gam[0] - 1.0
+    D[0] = (1.0 - ett) * Bv[0] * PI - cmu[0]
+    for c in range(2):
+        B_d[0, c] += gam_d[0, c]
+        C_d[0, c] += gam_d[0, c]
+        D_d[0, c] += ett * (Ddt[0, c] * rho / mu) * Bv[0] * PI - cmu_d[0, c]
+    D_d[0, 0] += (1.0 - ett) * dB[0] * PI
+    for i in range(nlay - 1):
+        gp1 = gam[i + 1]
+        # odd rows (index 2i+1)
+        r = 2 * i + 1
+        A[r] = (e1[i] + e3[i]) * (gp1 - 1.0)
+        Bm[r] = (e2[i] + e4[i]) * (gp1 - 1.0)
+        C[r] = 2.0 * (1.0 - gp1**2)
+        D[r] = (gp1 - 1.0) * (cpu[i + 1] - cpd[i]) + (1.0 - gp1) * (cmd[i] - cmu[i + 1])
+        for c in range(2):
+            ji = i + c          # column of layer i's tangent
+            jn = i + 1 + c      # column of layer i+1's tangent
+            A_d[r, ji] += (e1_d[i, c] + e3_d[i, c]) * (gp1 - 1.0)
+            A_d[r, jn] += (e1[i] + e3[i]) * gam_d[i + 1, c]
+            B_d[r, ji] += (e2_d[i, c] + e4_d[i, c]) * (gp1 - 1.0)
+            B_d[r, jn] += (e2[i] + e4[i]) * gam_d[i + 1, c]
+            C_d[r, jn] += -4.0 * gp1 * gam_d[i + 1, c]
+            D_d[r, jn] += (gam_d[i + 1, c] * (cpu[i + 1] - cpd[i]) + (gp1 - 1.0) * cpu_d[i + 1, c]
+                           - gam_d[i + 1, c] * (cmd[i] - cmu[i + 1]) - (1.0 - gp1) * cmu_d[i + 1, c])
+            D_d[r, ji] += -(gp1 - 1.0) * cpd_d[i, c] + (1.0 - gp1) * cmd_d[i, c]
+        # even rows (index 2i+2)
+        r = 2 * i + 2
+        A[r] = 2.0 * (1.0 - gam[i]**2)
+        Bm[r] = (e1[i] - e3[i]) * (gp1 + 1.0)
+        C[r] = (e1[i] + e3[i]) * (gp1 - 1.0)
+        D[r] = e3[i] * (cpu[i + 1] - cpd[i]) + e1[i] * (cmd[i] - cmu[i + 1])
+        for c in range(2):
+            ji = i + c
+            jn = i + 1 + c
+            A_d[r, ji] += -4.0 * gam[i] * gam_d[i, c]
+            B_d[r, ji] += (e1_d[i, c] - e3_d[i, c]) * (gp1 + 1.0)
+            B_d[r, jn] += (e1[i] - e3[i]) * gam_d[i + 1, c]
+            C_d[r, ji] += (e1_d[i, c] + e3_d[i, c]) * (gp1 - 1.0)
+            C_d[r, jn] += (e1[i] + e3[i]) * gam_d[i + 1, c]
+            D_d[r, ji] += (e3_d[i, c] * (cpu[i + 1] - cpd[i]) - e3[i] * cpd_d[i, c]
+                           + e1_d[i, c] * (cmd[i] - cmu[i + 1]) + e1[i] * cmd_d[i, c])
+            D_d[r, jn] += e3[i] * cpu_d[i + 1, c] - e1[i] * cmu_d[i + 1, c]
+    k = nlay - 1
+    A[L - 1] = e1[k] - sr * e3[k]
+    Bm[L - 1] = e2[k] - sr * e4[k]
+    b_surf = (Bv[N - 1] + b1[k] * mu) * PI
+    D[L - 1] = b_surf - cpd[k] + sr * cmd[k]
+    for c in range(2):
+        j = k + c
+        A_d[L - 1, j] += e1_d[k, c] - sr * e3_d[k, c]
+        B_d[L - 1, j] += e2_d[k, c] - sr * e4_d[k, c]
+        D_d[L - 1, j] += b1_d[k, c] * mu * PI - cpd_d[k, c] + sr * cmd_d[k, c]
+    D_d[L - 1, N - 1] += dB[N - 1] * PI
+
+    # ---------------- solve: M X = D  and  M X_d = D_d - M_d X
+    X = _tri_solve_multi(A, Bm, C, D.reshape(-1, 1))[:, 0]
+    R = D_d.copy()
+    for r in range(L):
+        for j in range(N):
+            v = B_d[r, j] * X[r]
+            if r > 0:
+                v += A_d[r, j] * X[r - 1]
+            if r < L - 1:
+                v += C_d[r, j] * X[r + 1]
+            R[r, j] -= v
+    Xd = _tri_solve_multi(A, Bm, C, R)
+
+    # positive / negative and Toon table-3 coefficients, values and tangents (nlay, N)
+    pos = X[0::2] + X[1::2]
+    neg = X[0::2] - X[1::2]
+    Gc = 1.0 / mu - lam
+    Hc = gam * (lam + 1.0 / mu)
+    Gv = Gc * pos; Hv = Hc * neg; Jv = Hc * pos; Kv = Gc * neg
+    Gd = np.zeros((nlay, N)); Hd = np.zeros((nlay, N)); Jd = np.zeros((nlay, N)); Kd = np.zeros((nlay, N))
+    for i in range(nlay):
+        for j in range(N):
+            pd = Xd[2 * i, j] + Xd[2 * i + 1, j]
+            nd = Xd[2 * i, j] - Xd[2 * i + 1, j]
+            Gd[i, j] = Gc[i] * pd
+            Hd[i, j] = Hc[i] * nd
+            Jd[i, j] = Hc[i] * pd
+            Kd[i, j] = Gc[i] * nd
+        for c in range(2):
+            j = i + c
+            Gc_d = -lam_d[i, c]
+            Hc_d = gam_d[i, c] * (lam[i] + 1.0 / mu) + gam[i] * lam_d[i, c]
+            Gd[i, j] += Gc_d * pos[i]
+            Hd[i, j] += Hc_d * neg[i]
+            Jd[i, j] += Hc_d * pos[i]
+            Kd[i, j] += Gc_d * neg[i]
+
+    # ---------------- angle sweeps (values and tangents)
+    ng, nt = ubar1.shape
+    fm_d = np.zeros(N)
+    fp_d = np.zeros(N)
+    for ig in range(ng):
+        for it in range(nt):
+            wgt = ang_w[ig, it] * scale
+            if wgt == 0.0:
+                continue
+            iu = ubar1[ig, it]
+            # downward
+            et = np.exp(-tau_top / iu)
+            fm = (1.0 - et) * Bv[0] * twopi
+            fm_d[:] = 0.0
+            fm_d[0] += (1.0 - et) * dB[0] * twopi
+            for c in range(2):
+                fm_d[c] += et * (Ddt[0, c] * rho / iu) * Bv[0] * twopi
+            for j in range(N):
+                Jlev[0, j] -= wgt * fm_d[j]
+            for i in range(nlay):
+                ea = np.exp(-dt[i] / iu)
+                eam = np.exp(-0.5 * dt[i] / iu)
+                dp = lam[i] * iu + 1.0
+                dmn = lam[i] * iu - 1.0
+                cJ = (ep[i] - ea) / dp
+                cK = (ea - em[i]) / dmn
+                cJm = (epm[i] - eam) / dp
+                cKm = (emm[i] - eam) / (-dmn)
+                q1, q2 = 1.0 - ea, iu * ea + dt[i] - iu
+                q1m, q2m = 1.0 - eam, iu * eam + 0.5 * dt[i] - iu
+                new_v = fm * ea + Jv[i] * cJ + Kv[i] * cK + s1[i] * q1 + s2[i] * q2
+                for j in range(N):
+                    mid = fm_d[j] * eam + Jd[i, j] * cJm + Kd[i, j] * cKm
+                    new = fm_d[j] * ea + Jd[i, j] * cJ + Kd[i, j] * cK
+                    c = j - i
+                    if c == 0 or c == 1:
+                        ea_d = -ea * Ddt[i, c] / iu
+                        eam_d = -0.5 * eam * Ddt[i, c] / iu
+                        cJ_d = ((ep_d[i, c] - ea_d) * dp - (ep[i] - ea) * lam_d[i, c] * iu) / dp**2
+                        cK_d = ((ea_d - em_d[i, c]) * dmn - (ea - em[i]) * lam_d[i, c] * iu) / dmn**2
+                        cJm_d = ((epm_d[i, c] - eam_d) * dp - (epm[i] - eam) * lam_d[i, c] * iu) / dp**2
+                        cKm_d = ((emm_d[i, c] - eam_d) * (-dmn) + (emm[i] - eam) * lam_d[i, c] * iu) / dmn**2
+                        mid += (fm * eam_d + Jv[i] * cJm_d + Kv[i] * cKm_d
+                                + s1_d[i, c] * q1m - s1[i] * eam_d
+                                + s2_d[i, c] * q2m + s2[i] * (iu * eam_d + 0.5 * Ddt[i, c]))
+                        new += (fm * ea_d + Jv[i] * cJ_d + Kv[i] * cK_d
+                                + s1_d[i, c] * q1 - s1[i] * ea_d
+                                + s2_d[i, c] * q2 + s2[i] * (iu * ea_d + Ddt[i, c]))
+                    fm_d[j] = new
+                    Jmid[i, j] -= wgt * mid
+                    Jlev[i + 1, j] -= wgt * new
+                fm = new_v
+            # upward
+            fp = (Bv[N - 1] + b1[nlay - 1] * iu) * twopi
+            fp_d[:] = 0.0
+            fp_d[N - 1] += dB[N - 1] * twopi
+            for c in range(2):
+                fp_d[nlay - 1 + c] += b1_d[nlay - 1, c] * iu * twopi
+            for j in range(N):
+                Jlev[N - 1, j] += wgt * fp_d[j]
+            for i in range(nlay - 1, -1, -1):
+                ea = np.exp(-dt[i] / iu)
+                eam = np.exp(-0.5 * dt[i] / iu)
+                dp = lam[i] * iu + 1.0
+                dmn = lam[i] * iu - 1.0
+                cG = (ep[i] * ea - 1.0) / dmn
+                cH = (1.0 - em[i] * ea) / dp
+                cGm = (ep[i] * eam - epm[i]) / dmn
+                cHm = -(em[i] * eam - emm[i]) / dp
+                q1, q2 = 1.0 - ea, iu - (dt[i] + iu) * ea
+                q1m, q2m = 1.0 - eam, iu + 0.5 * dt[i] - (dt[i] + iu) * eam
+                new_v = fp * ea + Gv[i] * cG + Hv[i] * cH + a1[i] * q1 + a2[i] * q2
+                for j in range(N):
+                    mid = fp_d[j] * eam + Gd[i, j] * cGm + Hd[i, j] * cHm
+                    new = fp_d[j] * ea + Gd[i, j] * cG + Hd[i, j] * cH
+                    c = j - i
+                    if c == 0 or c == 1:
+                        ea_d = -ea * Ddt[i, c] / iu
+                        eam_d = -0.5 * eam * Ddt[i, c] / iu
+                        cG_d = ((ep_d[i, c] * ea + ep[i] * ea_d) * dmn - (ep[i] * ea - 1.0) * lam_d[i, c] * iu) / dmn**2
+                        cH_d = ((-em_d[i, c] * ea - em[i] * ea_d) * dp - (1.0 - em[i] * ea) * lam_d[i, c] * iu) / dp**2
+                        cGm_d = ((ep_d[i, c] * eam + ep[i] * eam_d - epm_d[i, c]) * dmn
+                                 - (ep[i] * eam - epm[i]) * lam_d[i, c] * iu) / dmn**2
+                        cHm_d = -((em_d[i, c] * eam + em[i] * eam_d - emm_d[i, c]) * dp
+                                  - (em[i] * eam - emm[i]) * lam_d[i, c] * iu) / dp**2
+                        mid += (fp * eam_d + Gv[i] * cGm_d + Hv[i] * cHm_d
+                                + a1_d[i, c] * q1m - a1[i] * eam_d
+                                + a2_d[i, c] * q2m + a2[i] * (0.5 * Ddt[i, c] - Ddt[i, c] * eam - (dt[i] + iu) * eam_d))
+                        new += (fp * ea_d + Gv[i] * cG_d + Hv[i] * cH_d
+                                + a1_d[i, c] * q1 - a1[i] * ea_d
+                                + a2_d[i, c] * q2 + a2[i] * (-Ddt[i, c] * ea - (dt[i] + iu) * ea_d))
+                    fp_d[j] = new
+                    Jmid[i, j] += wgt * mid
+                    Jlev[i, j] += wgt * new
+                fp = new_v
+
+
+@njit(cache=True, parallel=True)
+def _thermal_jacobian_full(T, P, wno, dwni, DTAU, W0, COSB, dDTAU, dW0, dCOSB, gauss_wts, ubar1,
+                           ang_w, surf_reflect, nthreads_blocks):
+    """As _thermal_jacobian, with the optical properties' T-derivatives d* of shape (nlay, nwno, ngauss, 2)."""
+    nlevel = T.shape[0]
+    nwno = wno.shape[0]
+    ngauss = gauss_wts.shape[0]
+    Bv = _blackbody_integrated(T, wno, dwni)
+    dB = dplanck_integrated_dT(T, wno, dwni)
+    nb = nthreads_blocks
+    Jlev_b = np.zeros((nb, nlevel, nlevel))
+    Jmid_b = np.zeros((nb, nlevel, nlevel))
+    for b in prange(nb):
+        for w in range(b, nwno, nb):
+            for g in range(ngauss):
+                _jac_full_one_wavelength(DTAU[:, w, g].copy(), W0[:, w, g].copy(), COSB[:, w, g].copy(),
+                                         Bv[:, w].copy(), dB[:, w].copy(),
+                                         dDTAU[:, w, g, :].copy(), dW0[:, w, g, :].copy(), dCOSB[:, w, g, :].copy(),
+                                         P[0], P[1], ubar1, ang_w, surf_reflect,
+                                         Jlev_b[b], Jmid_b[b], gauss_wts[g] * dwni[w])
+    Jlev = np.zeros((nlevel, nlevel))
+    Jmid = np.zeros((nlevel, nlevel))
+    for b in range(nb):
+        Jlev += Jlev_b[b]
+        Jmid += Jmid_b[b]
+    return Jlev, Jmid
+
+
+@njit(cache=True)
+def _blackbody_integrated(T, wave, dwave):
+    """fluxes.blackbody_integrated (nbb = 1): mean of the Planck function at 3 sub-bins."""
+    h = 6.62607004e-27
+    c = 2.99792458e+10
+    k = 1.38064852e-16
+    nbb = 1
+    out = np.zeros((len(T), len(wave)))
+    for i in range(len(wave)):
+        for j in range(len(T)):
+            for kk in range(-nbb, nbb + 1):
+                nu = wave[i] + kk * dwave[i] / (2.0 * nbb)
+                out[j, i] += 2 * h * c**2 * nu**3 / (np.exp(h * c * nu / k / T[j]) - 1.0)
+    return out / (2 * nbb + 1.0)

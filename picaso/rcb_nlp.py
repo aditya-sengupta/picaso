@@ -316,406 +316,409 @@ class AdiabatBilinear:
 # The full-space NLP
 # ---------------------------------------------------------------------------------------
 
-def _objective_weighted_sq(nlp, x):
-    c = x[nlp.N:]
-    return np.sum(nlp.w * c**2), np.concatenate([np.zeros(nlp.N), 2 * nlp.w * c])
-
-
-def _objective_sq(nlp, x):
-    c = x[nlp.N:]
-    return np.sum(c**2), np.concatenate([np.zeros(nlp.N), 2 * c])
-
-
-def _make_subadiabatic_pnorm(p=2):
-    """-sum_i w_i max(grad_ad_i - nabla_i, 0)^p : reward subadiabaticity (doc section 3)."""
-    def obj(nlp, x):
-        lnT = x[:nlp.N]
-        nabla, dn_lo, dn_hi = nlp._nabla(lnT)
-        g, dg_lo, dg_hi = nlp._grad_ad(lnT)
-        s = np.maximum(g - nabla, 0.0)
-        f = -np.sum(nlp.w * s**p)
-        ds = -p * nlp.w * s**(p - 1)  # d f / d s
-        grad = np.zeros(nlp.n)
-        grad[:nlp.N - 1] += ds * (dg_lo - dn_lo)
-        grad[1:nlp.N] += ds * (dg_hi - dn_hi)
-        return f, grad
-    return obj
-
-
-class FluxPenaltyObjective:
+# ============================================================================================
+# Continuous RCB pressure
+# ============================================================================================
+def radiative_fraction(s, lnP):
     """
-    base objective + lam * sum_k (1 - c_{l(k)})^2 r_k(T)^2
+    For an RCB at ln P_b = s: f_i, the fraction (in ln P) of layer i that lies above the RCB,
+    and df_i/ds. f = 1 for layers fully above the RCB, 0 fully below, linear in s inside the
+    layer that contains it.
+    """
+    lo, hi = lnP[:-1], lnP[1:]
+    f = np.clip((s - lo) / (hi - lo), 0.0, 1.0)
+    df = np.where((s > lo) & (s < hi), 1.0 / (hi - lo), 0.0)
+    return f, df
 
-    Pushes the radiative rows toward r = 0 (a root, as t_start does) instead of anywhere in
-    the +-flux_tol band, and rewards c -> 1 in convective layers (where r is large).
-    The gradient needs the flux Jacobian; `value` does not, so line-search trial points cost
-    one get_fluxes call, not N.
+
+class RCBPressureSystem:
+    """
+    Square system G(ln T; s) = 0, continuous in the RCB log-pressure s, whose solutions at
+    s = ln P[n1] are exactly the fixed-RCB roots (RCB at level n1, as t_start with nstr[1] = n1):
+
+        G_0     = r_0                                              (top level: radiative)
+        G_{i+1} = f_i(s) r_{i+1} + (1 - f_i(s)) kappa (nabla_i - grad_ad_i)   (layer i)
+
+    A fully radiative layer (f = 1) balances flux; a fully convective one (f = 0) follows the
+    local adiabat; the layer holding the RCB blends the two. In that layer
+    nabla - grad_ad = -f r / ((1 - f) kappa), so it is stable against convection exactly when
+    r >= 0 there.
     """
 
-    def __init__(self, lam, base='weighted_sq'):
-        self.lam = lam
-        self.base = OBJECTIVES[base] if isinstance(base, str) else base
+    def __init__(self, fr, adiabat, at='top', kappa=1.0):
+        self.fr, self.adiabat, self.at, self.kappa = fr, adiabat, at, kappa
+        self.P = np.asarray(fr.pressure, dtype=float)
+        self.lnP = np.log(self.P)
+        self.dlnP = np.diff(self.lnP)
+        self.N = len(self.P)
+        self.n_flux = 0
+        self.n_jac = 0
 
-    def value(self, nlp, x):
-        N = nlp.N
-        r = nlp.fr(np.exp(x[:N]))
-        m = 1 - x[N:][nlp.layer_of_row]
-        return self.base(nlp, x)[0] + self.lam * np.sum(m**2 * r**2)
-
-    def __call__(self, nlp, x):
-        N = nlp.N
-        f, g = self.base(nlp, x)
-        g = g.copy()
-        r = nlp.fr(np.exp(x[:N]))
-        m = 1 - x[N:][nlp.layer_of_row]
-        f = f + self.lam * np.sum(m**2 * r**2)
-        g[:N] += 2 * self.lam * (m**2 * r) @ nlp._flux_jacobian_lnT(x[:N])
-        np.add.at(g, N + nlp.layer_of_row, -2 * self.lam * m * r**2)
-        return f, g
-
-
-OBJECTIVES = {
-    'weighted_sq': _objective_weighted_sq,      # sum w_i c_i^2, w_i ∝ Δln P_i (grid-independent)
-    'sq': _objective_sq,                        # the CVXPY-workshop toy objective
-    'subadiabatic_p2': _make_subadiabatic_pnorm(2),
-}
-
-
-class RCNLP:
-    """
-    Radiative-convective balance as one nonlinear program, with opacities frozen.
-
-    Variables (n = 2N - 1, N = nlevel):
-        x[:N]  = ln T at levels
-        x[N:]  = c, convective indicator per layer (0 radiative, 1 convective), N-1 of them
-
-    Constraint blocks, in order (see nlp_rcb_solver_plan.md):
-        schw   (N-1):  nabla_i - grad_ad_i                 <= schwarzschild_slack
-                       (or <= schwarzschild_slack * c_i if slack_scales_with_c: no slack in
-                       radiative layers, slack only to absorb spline-vs-table differences in
-                       convective ones)
-        mono   (N-2):  c_{i+1} - c_i                       >= 0          (omitted if allow_detached)
-        flux   (N)  :  (1 - c_{l(k)}) r_k(T)               in [-flux_tol, flux_tol]
-                       where r is FluxResidual's t_start-layout vector and l(0)=0, l(k)=k-1
-        adia   (N-1):  c_i (grad_ad_i - nabla_i)           <= adiabat_tol
-        smooth (N-2):  |Δ² ln T|                           <= smoothness  (only if smoothness given)
-        binary (N-1):  c_i (1 - c_i)                       <= binary_tol  (only if binary_tol given;
-                       forces each c_i to within ~binary_tol of 0 or 1)
-
-    nabla_i = Δln T_i / Δln P_i; grad_ad_i from AdiabatSpline at the convec()-style layer means.
-    """
-
-    def __init__(self, flux_residual, adiabat, objective='weighted_sq', allow_detached=False,
-                 flux_tol=5e-3, schwarzschild_slack=2e-3, adiabat_tol=1e-3, smoothness=None, binary_tol=None, slack_scales_with_c=False,
-                 adiabat_at='mean',
-                 pin_top_radiative=True, pin_bottom_convective=True, tmin=None, tmax=None,
-                 fd_eps=1e-4, fd_min_step=3.0, verbose=True):
-        self.fr = flux_residual
-        self.adiabat = adiabat
-        self.P = np.asarray(flux_residual.pressure, dtype=float)
-        self.N = N = len(self.P)
-        self.n = 2 * N - 1
-        self.dlnP = np.diff(np.log(self.P))
-        self.w = self.dlnP / self.dlnP.sum()
-        self.objective_fn = OBJECTIVES[objective] if isinstance(objective, str) else objective
-        self.allow_detached = allow_detached
-        self.flux_tol = flux_tol
-        self.schwarzschild_slack = schwarzschild_slack
-        self.adiabat_tol = adiabat_tol
-        self.smoothness = smoothness
-        self.binary_tol = binary_tol
-        self.slack_scales_with_c = slack_scales_with_c
-        self.adiabat_at = adiabat_at
-        self.pin_top_radiative = pin_top_radiative
-        self.pin_bottom_convective = pin_bottom_convective
-        self.tmin = flux_residual.Opagrid.tmin if tmin is None else tmin
-        self.tmax = flux_residual.Opagrid.tmax if tmax is None else tmax
-        self.fd_eps, self.fd_min_step = fd_eps, fd_min_step
-        self.verbose = verbose
-
-        # constraint block layout
-        self.blocks = [('schw', N - 1)]
-        if not allow_detached:
-            self.blocks.append(('mono', N - 2))
-        self.blocks += [('flux', N), ('adia', N - 1)]
-        if smoothness is not None:
-            self.blocks.append(('smooth', N - 2))
-        if binary_tol is not None:
-            self.blocks.append(('binary', N - 1))
-        self.slices, start = {}, 0
-        for name, size in self.blocks:
-            self.slices[name] = slice(start, start + size)
-            start += size
-        self.m = start
-        self.layer_of_row = np.concatenate([[0], np.arange(N - 1)])  # flux row k -> indicator l(k)
-
-        self._flux_jac_key = None
-        self._flux_jac = None
-        self.n_flux_jacobians = 0
-        self.history = []
-        self._structure = self._sparsity()
-
-    # ---------------- pieces ----------------
-    def unpack(self, x):
-        return np.exp(x[:self.N]), x[self.N:]
-
-    def _nabla(self, lnT):
-        nabla = np.diff(lnT) / self.dlnP
-        return nabla, -1.0 / self.dlnP, 1.0 / self.dlnP   # value, d/dlnT_i, d/dlnT_{i+1}
-
-    def _grad_ad(self, lnT):
+    def parts(self, lnT, s):
         T = np.exp(lnT)
-        g, dg_dT_lo, dg_dT_hi = self.adiabat.layer(T, self.P, at=self.adiabat_at)
-        return g, dg_dT_lo * T[:-1], dg_dT_hi * T[1:]   # chain rule to ln T
+        r = self.fr(T)
+        self.n_flux += 1
+        nabla = np.diff(lnT) / self.dlnP
+        g, dg_lo, dg_hi = self.adiabat.layer(T, self.P, at=self.at)
+        f, df = radiative_fraction(s, self.lnP)
+        return T, r, nabla, g, dg_lo * T[:-1], dg_hi * T[1:], f, df
 
-    def _flux_jacobian_lnT(self, lnT):
-        key = lnT.tobytes()
-        if key != self._flux_jac_key:
-            T = np.exp(lnT)
-            self._flux_jac = self.fr.jacobian(T, eps=self.fd_eps, min_step=self.fd_min_step) * T[None, :]
-            self._flux_jac_key = key
-            self.n_flux_jacobians += 1
-        return self._flux_jac
+    def residual(self, lnT, s):
+        T, r, nabla, g, _, _, f, _ = self.parts(lnT, s)
+        G = np.empty(self.N)
+        G[0] = r[0]
+        G[1:] = f * r[1:] + (1 - f) * self.kappa * (nabla - g)
+        return G
 
-    # ---------------- cyipopt interface ----------------
+    def jacobian(self, lnT, s):
+        """(G, dG/dlnT [N x N], dG/ds [N]) with the exact flux Jacobian."""
+        T, r, nabla, g, dg_lo, dg_hi, f, df = self.parts(lnT, s)
+        Jr = self.fr.jacobian(T, method='analytic') * T[None, :]   # dr/dlnT
+        self.n_jac += 1
+        N, k = self.N, self.kappa
+        G = np.empty(N)
+        G[0] = r[0]
+        G[1:] = f * r[1:] + (1 - f) * k * (nabla - g)
+        J = np.empty((N, N))
+        J[0] = Jr[0]
+        J[1:] = f[:, None] * Jr[1:]
+        i = np.arange(N - 1)
+        J[i + 1, i] += (1 - f) * k * (-1.0 / self.dlnP - dg_lo)
+        J[i + 1, i + 1] += (1 - f) * k * (1.0 / self.dlnP - dg_hi)
+        Gs = np.zeros(N)
+        Gs[1:] = df * (r[1:] - k * (nabla - g))
+        return G, J, Gs
+
+    def stability(self, lnT, s):
+        """nabla - grad_ad per layer, the radiative fractions f, and r."""
+        T, r, nabla, g, _, _, f, _ = self.parts(lnT, s)
+        return nabla - g, f, r
+
+    def solve(self, s, lnT0, tol=1e-10, max_iter=30, max_dlnT=0.3, broyden=False):
+        """
+        Newton on G(.; s) = 0 from lnT0, with a step cap and backtracking.
+
+        broyden=True: the exact Jacobian is computed once and then corrected after every step by
+        the "good" Broyden rank-1 update, J += (dG - J dy) dy^T / (dy^T dy). With a chemistry-
+        coupled residual this recovers the d(opacity)/dT part the frozen-opacity Jacobian leaves
+        out, and each iteration costs one residual instead of one Jacobian. If the line search
+        fails, the exact Jacobian is recomputed once before giving up.
+        """
+        lnT = np.array(lnT0, dtype=float)
+        G = self.residual(lnT, s)
+        hist = [float(np.max(np.abs(G)))]
+        J = None
+        refreshed = False
+        for _ in range(max_iter):
+            if hist[-1] < tol:
+                break
+            if J is None or not broyden:
+                G, J, _ = self.jacobian(lnT, s)
+            step = np.linalg.solve(J, -G)
+            step *= min(1.0, max_dlnT / np.max(np.abs(step)))
+            alpha = 1.0
+            while True:
+                G_new = self.residual(lnT + alpha * step, s)
+                if np.max(np.abs(G_new)) < (1 - 1e-4 * alpha) * hist[-1] or alpha < 1e-6:
+                    break
+                alpha *= 0.5
+            if alpha < 1e-6:
+                if broyden and not refreshed:   # stale Broyden Jacobian: refresh and retry
+                    J, refreshed = None, True
+                    continue
+                break
+            dy = alpha * step
+            if broyden:
+                J = J + np.outer(G_new - G - J @ dy, dy) / (dy @ dy)
+            lnT, G = lnT + dy, G_new
+            hist.append(float(np.max(np.abs(G))))
+        return lnT, dict(max_abs_G=hist[-1], iterations=len(hist) - 1)
+
+    def tangent(self, lnT, s):
+        """d lnT / ds along the solution curve: -(dG/dlnT)^{-1} dG/ds."""
+        _, J, Gs = self.jacobian(lnT, s)
+        return np.linalg.solve(J, -Gs)
+
+
+class RCBPressureNLP:
+    """
+    cyipopt problem in x = [ln T (N), s]:
+
+        maximize   s
+        subject to G(ln T; s) = 0                        (N equalities, RCBPressureSystem)
+                   f_i(s) (nabla_i - grad_ad_i) <= 0     (layers at least partly radiative are
+                                                          stable against convection)
+
+    The RCB pressure is continuous, so there are no indicators and nothing is mixed-integer.
+    s is scaled by s_scale in the objective.
+    """
+
+    def __init__(self, system, s_bounds, s_scale=1.0):
+        self.sys = system
+        self.N = system.N
+        self.s_bounds = s_bounds
+        self.s_scale = s_scale
+        self._key, self._val = None, None
+        self.history = []
+
+    def _eval(self, x):
+        key = x.tobytes()
+        if key != self._key:
+            lnT, s = x[:self.N], float(x[self.N])
+            G, J, Gs = self.sys.jacobian(lnT, s)
+            T, r, nabla, g, dg_lo, dg_hi, f, df = self.sys.parts(lnT, s)
+            h = f * (nabla - g)
+            N = self.N
+            H = np.zeros((N - 1, N + 1))
+            i = np.arange(N - 1)
+            H[i, i] = f * (-1.0 / self.sys.dlnP - dg_lo)
+            H[i, i + 1] = f * (1.0 / self.sys.dlnP - dg_hi)
+            H[:, N] = df * (nabla - g)
+            Jfull = np.zeros((2 * N - 1, N + 1))
+            Jfull[:N, :N] = J
+            Jfull[:N, N] = Gs
+            Jfull[N:] = H
+            self._key, self._val = key, (np.concatenate([G, h]), Jfull)
+        return self._val
+
     def objective(self, x):
-        if hasattr(self.objective_fn, 'value'):
-            return self.objective_fn.value(self, x)
-        return self.objective_fn(self, x)[0]
+        return -x[self.N] / self.s_scale
 
     def gradient(self, x):
-        return self.objective_fn(self, x)[1]
-
-    def _constraints_no_flux(self, x):
-        """All constraint blocks except flux (left as NaN); cheap, no get_fluxes call."""
-        N = self.N
-        lnT, c = x[:N], x[N:]
-        nabla = self._nabla(lnT)[0]
-        g = self._grad_ad(lnT)[0]
-        out = np.full(self.m, np.nan)
-        out[self.slices['schw']] = nabla - g
-        if self.slack_scales_with_c:
-            out[self.slices['schw']] -= self.schwarzschild_slack * c
-        if not self.allow_detached:
-            out[self.slices['mono']] = np.diff(c)
-        out[self.slices['adia']] = c * (g - nabla)
-        if self.smoothness is not None:
-            out[self.slices['smooth']] = np.diff(lnT, 2)
-        if self.binary_tol is not None:
-            out[self.slices['binary']] = c * (1 - c)
-        return out
+        g = np.zeros(self.N + 1)
+        g[self.N] = -1.0 / self.s_scale
+        return g
 
     def constraints(self, x):
-        N = self.N
-        out = self._constraints_no_flux(x)
-        r = self.fr(np.exp(x[:N]))
-        out[self.slices['flux']] = (1 - x[N:][self.layer_of_row]) * r
-        return out
-
-    def _dense_jacobian(self, x):
-        N = self.N
-        lnT, c = x[:N], x[N:]
-        J = np.zeros((self.m, self.n))
-        nabla, dn_lo, dn_hi = self._nabla(lnT)
-        g, dg_lo, dg_hi = self._grad_ad(lnT)
-        i = np.arange(N - 1)
-
-        s = self.slices['schw']
-        J[s.start + i, i] = dn_lo - dg_lo
-        J[s.start + i, i + 1] = dn_hi - dg_hi
-        if self.slack_scales_with_c:
-            J[s.start + i, N + i] = -self.schwarzschild_slack
-
-        if not self.allow_detached:
-            s = self.slices['mono']
-            k = np.arange(N - 2)
-            J[s.start + k, N + k] = -1.0
-            J[s.start + k, N + k + 1] = 1.0
-
-        s = self.slices['flux']
-        r = self.fr(np.exp(lnT))
-        Jr = self._flux_jacobian_lnT(lnT)
-        J[s, :N] = (1 - c[self.layer_of_row])[:, None] * Jr
-        J[s.start + np.arange(N), N + self.layer_of_row] = -r
-
-        s = self.slices['adia']
-        J[s.start + i, i] = c * (dg_lo - dn_lo)
-        J[s.start + i, i + 1] = c * (dg_hi - dn_hi)
-        J[s.start + i, N + i] = g - nabla
-
-        if self.smoothness is not None:
-            s = self.slices['smooth']
-            k = np.arange(N - 2)
-            J[s.start + k, k] = 1.0
-            J[s.start + k, k + 1] = -2.0
-            J[s.start + k, k + 2] = 1.0
-
-        if self.binary_tol is not None:
-            s = self.slices['binary']
-            J[s.start + i, N + i] = 1 - 2 * c
-        return J
-
-    def _sparsity(self):
-        N = self.N
-        S = np.zeros((self.m, self.n), dtype=bool)
-        i = np.arange(N - 1)
-        s = self.slices['schw']; S[s.start + i, i] = S[s.start + i, i + 1] = True
-        if self.slack_scales_with_c:
-            S[s.start + i, N + i] = True
-        if not self.allow_detached:
-            s = self.slices['mono']; k = np.arange(N - 2)
-            S[s.start + k, N + k] = S[s.start + k, N + k + 1] = True
-        s = self.slices['flux']; S[s, :N] = True; S[s.start + np.arange(N), N + self.layer_of_row] = True
-        s = self.slices['adia']; S[s.start + i, i] = S[s.start + i, i + 1] = S[s.start + i, N + i] = True
-        if self.smoothness is not None:
-            s = self.slices['smooth']; k = np.arange(N - 2)
-            S[s.start + k, k] = S[s.start + k, k + 1] = S[s.start + k, k + 2] = True
-        if self.binary_tol is not None:
-            s = self.slices['binary']; S[s.start + i, N + i] = True
-        return np.nonzero(S)
-
-    def jacobianstructure(self):
-        return self._structure
+        return self._eval(x)[0]
 
     def jacobian(self, x):
-        return self._dense_jacobian(x)[self._structure]
+        return self._eval(x)[1].ravel()
 
     def intermediate(self, alg_mod, iter_count, obj_value, inf_pr, inf_du, mu, d_norm,
                      regularization_size, alpha_du, alpha_pr, ls_trials):
-        self.history.append(dict(iter=iter_count, obj=obj_value, inf_pr=inf_pr, inf_du=inf_du, mu=mu))
+        self.history.append((iter_count, -obj_value * self.s_scale, inf_pr))
 
-    # ---------------- bounds ----------------
-    def variable_bounds(self):
-        N = self.N
-        lb = np.concatenate([np.full(N, np.log(self.tmin)), np.zeros(N - 1)])
-        ub = np.concatenate([np.full(N, np.log(self.tmax)), np.ones(N - 1)])
-        if self.pin_top_radiative:
-            ub[N] = 0.0
-        if self.pin_bottom_convective:
-            lb[-1] = 1.0
-        return lb, ub
+    def bounds(self):
+        lb = np.concatenate([np.full(self.N, np.log(50.0)), [self.s_bounds[0]]])
+        ub = np.concatenate([np.full(self.N, np.log(1e4)), [self.s_bounds[1]]])
+        cl = np.concatenate([np.zeros(self.N), np.full(self.N - 1, -1e19)])
+        cu = np.zeros(2 * self.N - 1)
+        return lb, ub, cl, cu
 
-    def constraint_bounds(self):
-        inf = 1e20
-        cl, cu = np.empty(self.m), np.empty(self.m)
-        bounds = dict(schw=(-inf, 0.0 if self.slack_scales_with_c else self.schwarzschild_slack), mono=(0.0, inf),
-                      flux=(-self.flux_tol, self.flux_tol), adia=(-inf, self.adiabat_tol),
-                      smooth=(-(self.smoothness or 0), self.smoothness or 0),
-                      binary=(-1e20, self.binary_tol or 0))
-        for name, _ in self.blocks:
-            cl[self.slices[name]], cu[self.slices[name]] = bounds[name]
-        return cl, cu
-
-    # ---------------- driver ----------------
-    def initial_indicators(self, rcb_index, width=1.0):
-        """Smooth step in c centred on layer rcb_index (layers below are convective)."""
-        j = np.arange(self.N - 1)
-        c = 1.0 / (1.0 + np.exp(-(j - rcb_index + 0.5) / width))
-        lb, ub = self.variable_bounds()
-        return np.clip(c, lb[self.N:], ub[self.N:])
-
-    def solve(self, T0, c0=None, rcb_guess=None, ipopt_options=None):
-        try:
-            import cyipopt
-        except ImportError as e:
-            raise ImportError("RCNLP.solve needs cyipopt (conda install -c conda-forge cyipopt)") from e
-        import time
-        if c0 is None:
-            if rcb_guess is None:
-                raise ValueError("give c0 or rcb_guess")
-            c0 = self.initial_indicators(rcb_guess)
-        x0 = np.concatenate([np.log(np.asarray(T0, dtype=float)), np.asarray(c0, dtype=float)])
-        lb, ub = self.variable_bounds()
-        x0 = np.clip(x0, lb, ub)
-        cl, cu = self.constraint_bounds()
-
-        prob = cyipopt.Problem(n=self.n, m=self.m, problem_obj=self, lb=lb, ub=ub, cl=cl, cu=cu)
-        opts = dict(hessian_approximation='limited-memory', mu_strategy='adaptive',
-                    tol=1e-6, acceptable_tol=1e-4, max_iter=200, print_level=5 if self.verbose else 0)
+    def solve(self, lnT0, s0, ipopt_options=None):
+        import cyipopt
+        lb, ub, cl, cu = self.bounds()
+        prob = cyipopt.Problem(n=self.N + 1, m=2 * self.N - 1, problem_obj=self,
+                               lb=lb, ub=ub, cl=cl, cu=cu)
+        opts = dict(hessian_approximation='limited-memory', tol=1e-8, constr_viol_tol=1e-8,
+                    max_iter=200, print_level=0, mu_strategy='adaptive')
         opts.update(ipopt_options or {})
         for k, v in opts.items():
             prob.add_option(k, v)
-
-        self.history = []
-        n_jac0 = self.n_flux_jacobians
-        t0 = time.time()
-        x, info = prob.solve(x0)
-        elapsed = time.time() - t0
-        return self.summarize(x, info=info, elapsed=elapsed, n_flux_jacobians=self.n_flux_jacobians - n_jac0)
-
-    def summarize(self, x, info=None, **extra):
-        N = self.N
-        T, c = self.unpack(x)
-        nabla = self._nabla(x[:N])[0]
-        g = self._grad_ad(x[:N])[0]
-        r = self.fr(T)
-        conv = np.nonzero(c > 0.5)[0]
-        rcb = int(conv[0]) if len(conv) else N - 1
-        rad_rows = np.nonzero(c[self.layer_of_row] <= 0.5)[0]
-        out = dict(temperature=T, pressure=self.P, convective_indicators=c, rcb_index=rcb,
-                   dtdp=nabla, grad_ad=g, flux_residual=r,
-                   max_flux_residual_radiative=float(np.max(np.abs(r[rad_rows]))) if len(rad_rows) else np.nan,
-                   max_superadiabaticity=float(np.max(nabla - g)),
-                   history=list(self.history))
-        if info is not None:
-            out.update(status=info['status'], status_msg=info['status_msg'], objective=info['obj_val'],
-                       constraint_violation=float(np.max(np.maximum(info['g'] - self.constraint_bounds()[1], 0)
-                                                         + np.maximum(self.constraint_bounds()[0] - info['g'], 0))))
-        out.update(extra)
-        return out
+        x, info = prob.solve(np.concatenate([lnT0, [s0]]))
+        return x, info
 
 
-# ---------------------------------------------------------------------------------------
-# Fixed-RCB radiative root (t_start-like), for building reference points
-# ---------------------------------------------------------------------------------------
-
-def convective_from_top(T, P, n1, adiabat):
+# ============================================================================================
+# Reduced-space solver: T(s) by Newton, 1-D search on s; outer chemistry/opacity loop
+# ============================================================================================
+def _rcb_state(system, lnT, s):
     """
-    Rebuild levels n1+1..N-1 from T[n1] downward exactly as climate.profile does:
-    T_{j+1} = T_j (P_{j+1}/P_j)^grad_ad(T_j, sqrt(P_j P_{j+1})) for layers j >= n1.
+    Stability along the curve at (lnT, s):
+      h_rad  : max (nabla - grad_ad) over fully radiative layers
+      h_part : (nabla - grad_ad) of the layer holding the RCB (0 if s is on a grid level)
+      r      : the flux residual vector (r[k+1] is layer k's midpoint)
     """
-    T = np.array(T, dtype=float)
-    for j in range(n1, len(P) - 1):
-        g = float(adiabat(T[j], np.sqrt(P[j] * P[j + 1])))
-        T[j + 1] = T[j] * (P[j + 1] / P[j]) ** g
-    return T
+    d, f, r = system.stability(lnT, s)
+    rad = f >= 1.0
+    part = (f > 0.0) & (f < 1.0)
+    h_rad = float(np.max(d[rad])) if rad.any() else -np.inf
+    h_part = float(np.max(d[part])) if part.any() else -np.inf
+    return h_rad, h_part, r
 
 
-def newton_radiative_root(fr, adiabat, T0, n1, tol=1e-10, max_iter=40, fd_rel=1e-6, verbose=False):
+def solve_rcb_pressure(system, lnT0, s0, s_tol=1e-3, G_tol=1e-9, walk_tol=1e-4, margin_factor=20.0,
+                       max_halvings=8, newton_max_iter=30, broyden=False, verbose=False):
     """
-    Solve r_k(T) = 0 for the radiative rows k = 0..n1 (layers 0..n1-1) in the n1+1 unknowns
-    T[0..n1], with layers n1.. convective (convective_from_top). This is the square system
-    t_start solves for nstr[1] = n1, but driven to a root instead of stopping at |r| < 5e-3.
-    Forward-difference Jacobian (relative step fd_rel), Newton with backtracking.
-    Returns (T, info).
+    Reduced-space solve of   max s  s.t.  G(y; s) = 0,  every (partly) radiative layer stable.
+
+    y(s) is followed by a tangent predictor + Newton corrector (RCBPressureSystem.tangent /
+    .solve), halving the step in s if Newton fails. The search moves level by level:
+
+    * at a grid level k (layers < k radiative, >= k convective), the RCB can move into layer k
+      only if r in layer k is >= 0: inside the RCB layer nabla - grad_ad = -f r / ((1-f) kappa),
+      so r < 0 makes it unstable for any f > 0 and the answer is s = ln P[k] exactly;
+    * otherwise step to level k+1; if a fully radiative layer has become unstable there, the
+      answer lies inside layer k and is found by bisection (to s_tol of the layer's width).
+
+    Intermediate levels are only solved to |G| < walk_tol; a level is re-solved to G_tol when
+    the quantity that decides it (max nabla - grad_ad of the radiative layers, or r in the next
+    layer) is within margin_factor * walk_tol of zero. The returned point is always solved to
+    G_tol. s0 is snapped to the nearest grid level; an unstable start moves up first.
+    Returns (lnT, s, info).
     """
-    P = fr.pressure
-    u = np.array(T0[:n1 + 1], dtype=float)
-    full = lambda u_: convective_from_top(np.concatenate([u_, T0[n1 + 1:]]), P, n1, adiabat)
-    res = lambda u_: fr(full(u_))[:n1 + 1]
-    r = res(u)
-    hist = [float(np.max(np.abs(r)))]
-    for it in range(max_iter):
-        if hist[-1] < tol:
+    lnP = system.lnP
+    N = system.N
+    stats = dict(newton_solves=0, newton_its=0, tangents=0, halvings=0, refinements=0, path=[])
+
+    def newton_at(s, lnT_guess, tol):
+        lnT, info = system.solve(s, lnT_guess, tol=0.1 * tol, max_iter=newton_max_iter, broyden=broyden)
+        stats['newton_solves'] += 1
+        stats['newton_its'] += info['iterations']
+        return lnT, info['max_abs_G']
+
+    def move(lnT, s_from, s_to, tol, depth=0):
+        """Follow the curve from (lnT, s_from) to s_to, solving to |G| < tol."""
+        pred = lnT + (s_to - s_from) * system.tangent(lnT, s_from)
+        stats['tangents'] += 1
+        lnT_new, G = newton_at(s_to, pred, tol)
+        if G < tol:
+            return lnT_new
+        if depth >= max_halvings:
+            raise RuntimeError(f'path following failed between s={s_from:.5f} and {s_to:.5f} (|G|={G:.1e})')
+        stats['halvings'] += 1
+        s_mid = 0.5 * (s_from + s_to)
+        lnT_mid = move(lnT, s_from, s_mid, tol, depth + 1)
+        return move(lnT_mid, s_mid, s_to, tol, depth + 1)
+
+    def level(k, lnT, tol):
+        """State at grid level k; re-solve to G_tol if a decision there is marginal."""
+        h_rad, _, r = _rcb_state(system, lnT, lnP[k])
+        margin = min(abs(h_rad), abs(r[k + 1]) if k + 1 < N else np.inf)
+        if tol > G_tol and margin < margin_factor * tol:
+            lnT, G = newton_at(lnP[k], lnT, G_tol)
+            stats['refinements'] += 1
+            if G >= G_tol:
+                raise RuntimeError(f'Newton failed refining level {k} (|G|={G:.1e})')
+            h_rad, _, r = _rcb_state(system, lnT, lnP[k])
+            tol = G_tol
+        stats['path'].append((k, h_rad, float(r[k + 1]) if k + 1 < N else np.nan))
+        return lnT, h_rad, r, tol
+
+    def stable(h_rad, h_part):
+        return h_rad <= 0.0 and h_part <= 0.0
+
+    k = int(np.clip(np.argmin(np.abs(lnP - s0)), 1, N - 2))
+    lnT, G = newton_at(lnP[k], np.asarray(lnT0, dtype=float), walk_tol)
+    if G >= walk_tol:
+        raise RuntimeError(f'Newton failed at the starting RCB level {k} (|G|={G:.1e})')
+    lnT, h_rad, r, tol = level(k, lnT, walk_tol)
+
+    # unstable start: move up level by level until the radiative layers are stable
+    while not stable(h_rad, -np.inf):
+        if k <= 1:
+            raise RuntimeError('no stable RCB found above the start')
+        lnT = move(lnT, lnP[k], lnP[k - 1], walk_tol)
+        k -= 1
+        lnT, h_rad, r, tol = level(k, lnT, walk_tol)
+
+    # stable at level k: deepen while the RCB can enter the next layer
+    s_star = None
+    while s_star is None:
+        if r[k + 1] < 0.0:
+            s_star, where = lnP[k], 'level (next layer would need negative convective flux)'
             break
-        J = np.empty((n1 + 1, n1 + 1))
-        for k in range(n1 + 1):
-            du = fd_rel * u[k]
-            up = u.copy(); up[k] += du
-            J[:, k] = (res(up) - r) / du
-        step = np.linalg.solve(J, -r)
-        step *= min(1.0, 0.3 / np.max(np.abs(step / u)))   # at most 30% change per level
-        alpha = 1.0
-        while True:
-            u_new = u + alpha * step
-            r_new = res(u_new)
-            if np.max(np.abs(r_new)) < (1 - 1e-4 * alpha) * hist[-1] or alpha < 1e-6:
-                break
-            alpha *= 0.5
-        u, r = u_new, r_new
-        hist.append(float(np.max(np.abs(r))))
-        if verbose:
-            print(f"  newton {it}: max|r| = {hist[-1]:.2e} (alpha {alpha:g})")
-        if alpha < 1e-6:
+        if k + 1 >= N - 1:
+            s_star, where = lnP[k], 'bottom of the grid'
             break
-    return full(u), dict(max_abs_r=hist[-1], history=hist, iterations=len(hist) - 1)
+        lnT_next = move(lnT, lnP[k], lnP[k + 1], walk_tol)
+        lnT_next, h_next, r_next, tol_next = level(k + 1, lnT_next, walk_tol)
+        if stable(h_next, -np.inf):
+            k, lnT, r, tol = k + 1, lnT_next, r_next, tol_next
+            continue
+        # a radiative layer turns superadiabatic inside layer k: bisect (at full accuracy)
+        lo, hi = lnP[k], lnP[k + 1]
+        lnT_lo, _ = newton_at(lo, lnT, G_tol)
+        while hi - lo > s_tol * (lnP[k + 1] - lnP[k]):
+            mid = 0.5 * (lo + hi)
+            lnT_mid = move(lnT_lo, lo, mid, G_tol)
+            h_rad_m, h_part_m, _ = _rcb_state(system, lnT_mid, mid)
+            if stable(h_rad_m, h_part_m):
+                lo, lnT_lo = mid, lnT_mid
+            else:
+                hi = mid
+        s_star, lnT, where = lo, lnT_lo, 'inside a layer (a radiative layer reaches the adiabat)'
+
+    # the answer is always solved to G_tol (and its decision re-checked there)
+    lnT_star, G = newton_at(s_star, lnT, G_tol)
+    if G >= G_tol:
+        raise RuntimeError(f'final Newton solve failed at s = {s_star:.5f} (|G|={G:.1e})')
+    if where.startswith('level'):
+        h_rad, _, r = _rcb_state(system, lnT_star, s_star)
+        kk = int(np.argmin(np.abs(lnP - s_star)))
+        if h_rad > 0 or r[kk + 1] >= 0:
+            raise RuntimeError(f'decision at level {kk} flipped at full accuracy '
+                               f'(stab {h_rad:+.1e}, r {r[kk + 1]:+.1e}); lower walk_tol')
+    i = int(np.clip(np.searchsorted(lnP, s_star, side='right') - 1, 0, N - 2))
+    f = float(radiative_fraction(s_star, lnP)[0][i])
+    info = dict(stats, s=float(s_star), P_rcb=float(np.exp(s_star)), rcb_layer=i, f=f, limited_by=where,
+                max_abs_G=float(np.max(np.abs(system.residual(lnT_star, s_star)))))
+    if verbose:
+        print(f'  RCB at P = {info["P_rcb"]:.5g} bar (layer {i}, f = {f:.3f}; {where}); '
+              f'{stats["newton_solves"]} Newton solves, {stats["newton_its"]} iterations, '
+              f'{stats["tangents"]} tangents, {stats["refinements"]} refinements')
+    return lnT_star, float(s_star), info
+
+
+class CoupledFluxResidual:
+    """
+    The flux residual r(T) with chemistry and opacities evaluated at T itself, which is what
+    climate.profile's outer loop converges to. Same interface as FluxResidual (r(T),
+    jacobian(T, method), pressure), so RCBPressureSystem uses it unchanged.
+
+    Every new T rebuilds the atmosphere (bundle.add_pt, premix_atmosphere, calculate_atm) via
+    FluxResidual.from_bundle. jacobian() is the exact *frozen-opacity* Jacobian at T: it leaves
+    out d(opacity)/dT, so Newton on the coupled residual is an inexact Newton (linear
+    convergence), with the line search on the coupled |G| controlling the step.
+    """
+
+    def __init__(self, bundle, opacityclass, T0, nblocks=1):
+        self.bundle, self.opacityclass, self.nblocks = bundle, opacityclass, nblocks
+        self._T, self._fr = None, None
+        self.n_rebuilds = 0
+        fr = self._at(np.asarray(T0, dtype=float))
+        self.pressure, self.nlevel = fr.pressure, fr.nlevel
+
+    def _at(self, T):
+        if self._T is None or not np.array_equal(T, self._T):
+            self._fr = FluxResidual.from_bundle(self.bundle, self.opacityclass, temperature=T)
+            self._fr.jacobian_nblocks = self.nblocks
+            self._T = np.array(T, dtype=float)
+            self.n_rebuilds += 1
+        return self._fr
+
+    def __call__(self, T):
+        T = np.asarray(T, dtype=float)
+        return self._at(T)(T)
+
+    def jacobian(self, T, method='analytic', **kwargs):
+        T = np.asarray(T, dtype=float)
+        return self._at(T).jacobian(T, method=method, **kwargs)
+
+
+def solve_rce(bundle, opacityclass, T0, rcb_level0, adiabat, nblocks=1, kappa=1.0, G_tol=1e-7,
+              newton_max_iter=80, broyden=True, verbose=True):
+    """
+    Radiative-convective equilibrium with a continuous RCB pressure and chemistry/opacities
+    consistent with T, in one reduced-space solve (no separate inner/outer loops): the
+    residual G uses CoupledFluxResidual, so every Newton iterate, path step and stability test
+    sees chemistry and opacities at its own T.
+
+    `bundle` must have gravity, effective_temp, inputs_climate and atmosphere (chemistry) set.
+    """
+    import time
+    t0 = time.perf_counter()
+    fr = CoupledFluxResidual(bundle, opacityclass, T0, nblocks=nblocks)
+    P = np.asarray(fr.pressure, dtype=float)
+    system = RCBPressureSystem(fr, adiabat, at='top', kappa=kappa)
+    lnT, s, info = solve_rcb_pressure(system, np.log(np.asarray(T0, dtype=float)), np.log(P[rcb_level0]),
+                                      G_tol=G_tol, newton_max_iter=newton_max_iter, broyden=broyden,
+                                      verbose=verbose)
+    return dict(temperature=np.exp(lnT), pressure=P, s=s, P_rcb=info['P_rcb'], rcb_layer=info['rcb_layer'],
+                f=info['f'], limited_by=info['limited_by'], max_abs_G=info['max_abs_G'],
+                converged=info['max_abs_G'] < G_tol, newton_solves=info['newton_solves'],
+                refinements=info['refinements'],
+                newton_its=info['newton_its'], tangents=info['tangents'], halvings=info['halvings'],
+                flux_calls=system.n_flux, jacobians=system.n_jac, chemistry_rebuilds=fr.n_rebuilds,
+                wall=time.perf_counter() - t0)

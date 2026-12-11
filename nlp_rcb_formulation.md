@@ -1,54 +1,101 @@
-# The NLP for radiative-convective equilibrium
+# Radiative-convective equilibrium with a continuous RCB pressure
 
-This is what `picaso/rcb_nlp.py::RCNLP` solves. Terminology follows PICASO 3.0 (Mukherjee et al. 2023) and PICASO 4.0 (Mang et al. 2026). Results are in `nlp_rcb_progress.md`.
+This is the problem solved by `RCBPressureSystem` and `RCBPressureNLP` in `picaso/rcb_nlp.py`, tested by `scripts/free_rcb/rcb_pressure.py`. Terminology follows PICASO 3.0 (Mukherjee et al. 2023) and PICASO 4.0 (Mang et al. 2026). Results are in `nlp_rcb_progress.md` §2a.
 
 ## Setup
 
-- **Grid.** Levels k = 0..N−1 (N = 91, from top to bottom) at fixed pressures Pₖ. Layer i lies between levels i and i+1.
-- **Variables.**
+- **Grid.** Levels k = 0..N−1 (N = 91, from top to bottom) at fixed pressures Pₖ. Layer i lies between levels i and i+1, with Δln Pᵢ = ln Pᵢ₊₁ − ln Pᵢ.
+- **Unknowns.**
   - yₖ = ln Tₖ, the T(P) profile at the levels.
-  - cᵢ ∈ [0, 1], a *convective indicator* for each layer: 0 means radiative, 1 means convective. The RCB is the first layer with cᵢ > 0.5.
-- **Lapse rate:** ∇ᵢ = dlnT/dlnP = (yᵢ₊₁ − yᵢ) / (ln Pᵢ₊₁ − ln Pᵢ).
-- **Local adiabatic lapse rate:** ∇ad,ᵢ is interpolated from the precomputed H/He grid.
-  - Default: `AdiabatBilinear` evaluated at the upper level (Tᵢ, √(PᵢPᵢ₊₁)). This is how PICASO forces convective layers to follow the adiabat.
-  - Alternative: `AdiabatSpline` at the layer mean (smooth, but it doesn't match PICASO exactly).
+  - s = ln P_b, the log-pressure of the radiative-convective boundary (RCB). It is a continuous variable, not a layer index.
+- **Lapse rate:** ∇ᵢ = dlnT/dlnP = (yᵢ₊₁ − yᵢ) / Δln Pᵢ.
+- **Local adiabatic lapse rate:** ∇ad,ᵢ is interpolated from the precomputed H/He grid exactly as `did_grad_cp` does (`AdiabatBilinear`). It is evaluated at the upper level, (Tᵢ, √(PᵢPᵢ₊₁)), which is how PICASO forces convective layers to follow the local adiabat.
 - **Flux imbalance:** rₖ = (net radiative flux − σTeff⁴) / σTeff⁴.
-  - rₖ is evaluated at the top level and at each layer midpoint, in `t_start`'s layout. Row k belongs to layer ℓ(k), with ℓ(0) = 0 and ℓ(k) = k − 1.
+  - r₀ is at the top level, and rᵢ₊₁ at the midpoint of layer i, in `t_start`'s layout.
   - Chemistry and correlated-k opacities are held fixed at the initial guess, as within `t_start`.
-- **Layer weights:** wᵢ = Δln Pᵢ / Σ Δln P.
+- **Radiative fraction of each layer:** fᵢ(s) = clip((s − ln Pᵢ) / Δln Pᵢ, 0, 1), the fraction of layer i (in ln P) that lies above the RCB.
+  - fᵢ = 1 for layers fully above the RCB and 0 fully below.
+  - It is linear in s inside the one layer that holds the RCB.
 
-## Problem
+## Equations
 
-minimize   Σᵢ wᵢ cᵢ²   (+ λ Σₖ (1 − c_ℓ(k))² rₖ²   if `FluxPenaltyObjective(λ)`)
+For each s there are N equations in the N unknowns y:
 
-subject to
-
-| constraint | meaning | default |
+| row | equation | meaning |
 |---|---|---|
-| ∇ᵢ − ∇ad,ᵢ ≤ s | no layer unstable against convection (superadiabatic) | s = 0 with the bilinear adiabat |
-| cᵢ₊₁ ≥ cᵢ | convective below, radiative above (no detached convective zone) | on |
-| \|(1 − c_ℓ(k)) rₖ\| ≤ ε_F | radiative layers within PICASO's tolerance of flux difference from σTeff⁴ | ε_F = 5e-3 |
-| cᵢ (∇ad,ᵢ − ∇ᵢ) ≤ ε_A | convective layers follow the local adiabatic lapse rate | ε_A = 1e-3 |
-| c₀ = 0, c_N−2 = 1 | radiative top layer, convective bottom layer | on |
-| T_min ≤ Tₖ ≤ 10⁴ K, 0 ≤ cᵢ ≤ 1 | bounds | |
+| 0 | G₀ = r₀ = 0 | the top level is in radiative equilibrium |
+| i + 1 (layer i) | Gᵢ₊₁ = fᵢ(s) rᵢ₊₁ + (1 − fᵢ(s)) κ (∇ᵢ − ∇ad,ᵢ) = 0 | radiative layers balance flux; convective layers follow the local adiabat |
 
-Options:
-- `binary_tol=ε`: cᵢ(1 − cᵢ) ≤ ε.
-- `slack_scales_with_c`: the stability bound becomes ∇ − ∇ad ≤ s·cᵢ.
-- `smoothness`: a bound on Δ²ln T.
-- `allow_detached`: drops the ordering constraint.
+κ is a scale factor, set to 1 by default. G(y; s) is continuous in s and piecewise smooth, with kinks at grid levels where fᵢ starts or stops changing.
 
-The first objective term pushes the RCB as deep as possible, mirroring PICASO's recommendation to "start with a deeper guess for the radiative-convective boundary." The penalty term asks for an exact root of the flux imbalance rather than any point inside the tolerance.
+**Relation to PICASO.** At s = ln P[n₁] every layer is fully radiative or fully convective. G = 0 is then exactly the square system `t_start` solves with nstr[1] = n₁:
+- flux balance in rows 0..n₁;
+- convective layers rebuilt below n₁ as Tⱼ₊₁ = Tⱼ (Pⱼ₊₁/Pⱼ)^∇ad.
 
-## Solver
+The difference is that here it is driven to an exact root, not stopped at |r| ≤ 5e-3. Between grid levels, the layer holding the RCB blends the two equations, so the solution T(s) moves continuously from one fixed-RCB root to the next.
 
-- IPOPT through cyipopt, with a limited-memory Hessian.
-- All constraint derivatives are analytic except ∂r/∂y. That is PICASO's Jacobian A_ij, computed by default by perturbing each level's temperature and recomputing the net radiative fluxes (N flux calls, about 3.5 s). With `jacobian_method = 'analytic'` it is exact and takes about 0.2 s (`picaso/flux_jacobian.py`).
+## Stability and the choice of RCB
 
-## Reference solution: fixed-RCB root
+Every layer that is at least partly radiative must be stable against convection:
 
-`newton_radiative_root(fr, adiabat, T0, n₁)` is PICASO's iterative scheme with the RCB held at layer n₁:
-- Newton-Raphson on r₀..r_n₁ = 0 for T₀..T_n₁.
-- Levels below n₁ are forced to follow the local adiabatic lapse rate, Tⱼ₊₁ = Tⱼ(Pⱼ₊₁/Pⱼ)^∇ad (`convective_from_top`).
+  hᵢ = fᵢ(s) (∇ᵢ − ∇ad,ᵢ) ≤ 0.
 
-It is iterated to |r| ~ 1e-11 instead of stopping at 5e-3. The roots at PICASO's RCB, and at RCBs shifted from it, are the reference points for the optimality checks.
+Fully convective layers satisfy this trivially, because ∇ᵢ = ∇ad,ᵢ there. In the layer j that holds the RCB (0 < fⱼ < 1), row j + 1 gives
+
+  ∇ⱼ − ∇ad,ⱼ = −fⱼ rⱼ₊₁ / ((1 − fⱼ) κ),
+
+so the RCB layer is stable exactly when rⱼ₊₁ ≥ 0. That is, radiation there can carry at least σTeff⁴, and no negative convective flux is needed. The condition does not depend on κ.
+
+The RCB is the deepest stable one:
+
+  maximize s   subject to   G(y; s) = 0,   hᵢ(y; s) ≤ 0 for all layers i.
+
+The two sides of the RCB are ruled out differently:
+- **Too deep:** flux balance and stability can't both hold. Either a fully radiative layer becomes superadiabatic, or the RCB layer has r < 0.
+- **Too shallow:** a larger s, i.e. a better objective, is reachable along a connected path of feasible solutions T(s).
+
+There are no convective indicators, no flux tolerance band, and nothing mixed-integer.
+
+## Derivatives
+
+Everything is exact.
+- **dG/dy:**
+  - Row 0 is the flux Jacobian ∂r₀/∂y.
+  - Row i + 1 is fᵢ ∂rᵢ₊₁/∂y + (1 − fᵢ) κ (∂∇ᵢ/∂y − ∂∇ad,ᵢ/∂y).
+  - The lapse-rate term is bidiagonal, ±1/Δln Pᵢ on yᵢ₊₁ and yᵢ. The adiabat term acts on yᵢ only, through the bilinear table's cell derivative.
+- **dG/ds:** in the RCB layer only, it is (1/Δln Pⱼ)(rⱼ₊₁ − κ(∇ⱼ − ∇ad,ⱼ)). It is zero elsewhere.
+- **dh/dy and dh/ds** follow the same pattern.
+- **∂r/∂y = (∂r/∂T) T:**
+  - ∂r/∂T comes from `picaso/flux_jacobian.py`. With opacities fixed, the thermal net flux is linear in the Planck source, so all columns come from one pass through the two-stream solve. That takes about 0.2 s on 1 thread, against 3.4 s for finite differences.
+  - The visible (reflected) flux is held fixed.
+
+## Solving
+
+**Reduced space (recommended; `solve_rcb_pressure`, `solve_rce`).** Treat s as the only search variable.
+1. For each s, solve G(y; s) = 0 by Newton's method from the previous solution (`RCBPressureSystem.solve`), with a 0.3 cap on |Δy| per step and a backtracking line search.
+2. To step in s, predict with the path tangent, dy/ds = −(∂G/∂y)⁻¹ ∂G/∂s (`RCBPressureSystem.tangent`), then correct with Newton.
+3. Search for the largest stable s along the path, a grid level at a time:
+   - from an unstable start, walk up until the radiative layers are stable;
+   - at a stable level k, move into layer k only if rₖ₊₁ ≥ 0, otherwise stop at s = ln P[k];
+   - if a fully radiative layer turns superadiabatic inside a layer, bisect there.
+
+   Intermediate levels are solved loosely (|G| < 1e-4). A level is tightened when its deciding quantity is close to zero, and the answer is always solved to the final tolerance.
+
+**Chemistry and opacities.** `solve_rce` uses `CoupledFluxResidual`, which recomputes chemistry and opacities at every T the solver evaluates. So r, G and the stability tests are self-consistent at every iterate; there is no outer loop.
+- The Jacobian ∂G/∂y uses the exact frozen-opacity flux Jacobian, corrected after each Newton step by a Broyden rank-1 update (`broyden=True`). That update approximately accounts for d(opacity)/dT.
+- An exact version of that term is in progress: forward-mode derivatives of the thermal solver with respect to each layer's dtau, w0 and cosb (`_thermal_jacobian_full`), times their T-derivatives from the chemistry and opacity tables.
+
+The optimum generally sits exactly on a grid level, because r just below the RCB changes sign between consecutive layers. The answer is then the same as PICASO's discrete RCB, at no extra cost.
+
+**Full space** (`RCBPressureNLP`). This is IPOPT over x = [y, s]: maximize s subject to G = 0 (N equalities) and h ≤ 0 (N − 1 inequalities), with a limited-memory Hessian.
+- It reaches the same RCB when it converges.
+- In tests it reported local infeasibility from half of the starting points. Probable causes:
+  - the h constraints are identically zero in fully convective layers;
+  - the feasible set ends at a kink exactly at the optimum.
+- It is kept for comparison, not as the main solver.
+
+## Not yet covered
+
+- **Detached convective zones.** These need a second pair of boundary pressures: the top and bottom of the detached zone, blended in the same way.
+- **PICASO's convection threshold.** PICASO starts convection when ∇ ≥ 0.98 ∇ad (M23). The stability test here uses ∇ ≤ ∇ad. To match PICASO, use hᵢ = fᵢ(∇ᵢ − 0.98 ∇ad,ᵢ), keeping ∇ad in G.
+- **Irradiated planets** (the reflected flux is held fixed), clouds, and hard surfaces.
