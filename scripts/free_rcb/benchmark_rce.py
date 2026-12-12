@@ -36,9 +36,13 @@ from picaso.rcb_nlp import FluxResidual, solve_rce  # noqa: E402
 DEFAULT_MODELS = ['400,1000', '700,316', '1000,1000', '1500,100', '2000,100']
 
 
+NBLOCKS = 1
+
+
 def run_picaso(tint, grav, jacobian):
     P, Tg, n0 = load_initial_guess(tint, grav)
     climate.JACOBIAN_METHOD = jacobian
+    climate.JACOBIAN_NBLOCKS = NBLOCKS
     bundle = make_bundle(tint, grav, P, Tg, n0)
     t0 = time.perf_counter()
     out = bundle.climate(opacity_ck, verbose=False)
@@ -52,11 +56,12 @@ def run_picaso(tint, grav, jacobian):
 def run_rcb_pressure(tint, grav):
     P, Tg, n0 = load_initial_guess(tint, grav)
     bundle = make_bundle(tint, grav, P, Tg, n0)
-    out = solve_rce(bundle, opacity_ck, Tg, n0, adiabat, verbose=False)
+    out = solve_rce(bundle, opacity_ck, Tg, n0, adiabat, nblocks=NBLOCKS, verbose=False)
     return dict(T=out['temperature'], rcb_level=out['rcb_layer'] if out['f'] == 0 else out['rcb_layer'] + 1,
                 P_rcb=out['P_rcb'], f=out['f'], converged=int(out['converged']), wall=out['wall'],
                 limited_by=out['limited_by'], newton_its=out['newton_its'], jacobians=out['jacobians'],
-                chemistry_rebuilds=out['chemistry_rebuilds'])
+                chemistry_rebuilds=out['chemistry_rebuilds'], refreshes=out['refreshes'],
+                opacity_jacobians=out['opacity_jacobians'])
 
 
 def checks(tint, grav, T, n1):
@@ -76,12 +81,18 @@ def main():
     ap.add_argument('--models', nargs='+', default=DEFAULT_MODELS)
     ap.add_argument('--skip', nargs='*', default=[])
     ap.add_argument('--out', default=None, help='write results as JSON here')
+    ap.add_argument('--nblocks', type=int, default=1, help='threads for the exact Jacobians')
     args = ap.parse_args()
+    global NBLOCKS
+    NBLOCKS = args.nblocks
 
-    # compile numba kernels once (flux, exact Jacobian) so the first timing isn't inflated
+    # compile numba kernels once (get_fluxes is not cached; exact Jacobians) so no timing pays it
+    from picaso.rcb_nlp import CoupledFluxResidual
     P, Tg, n0 = load_initial_guess(1000, 1000)
-    fr = FluxResidual.from_bundle(make_bundle(1000, 1000, P, Tg, n0), opacity_ck, temperature=Tg)
-    fr.jacobian(Tg, method='analytic')
+    cr = CoupledFluxResidual(make_bundle(1000, 1000, P, Tg, n0), opacity_ck, Tg, nblocks=NBLOCKS)
+    cr(Tg)
+    cr.jacobian(Tg, method='full')
+    cr.jacobian(Tg, method='analytic')
 
     results = {}
     for m in args.models:
@@ -106,7 +117,8 @@ def main():
             r['dT_vs_stored'] = float(np.max(np.abs(r['T'] / T_ref - 1)))
             res[name] = r
             extra = (f", P_rcb {r['P_rcb']:.5g} bar (f={r['f']:.3f}), {r['newton_its']} Newton its, "
-                     f"{r['jacobians']} Jacobians, {r['chemistry_rebuilds']} chemistry rebuilds"
+                     f"{r['jacobians']} Jacobians, {r['chemistry_rebuilds']} chemistry rebuilds, "
+                     f"{r['refreshes']} refreshes ({r['opacity_jacobians']} opacity Jacobians)"
                      if name == 'rcb_pressure' else f", cvz_locs {r['cvz']}")
             print(f'  {name:<13} {r["wall"]:7.1f} s  RCB level {r["rcb_level"]:>2d}  converged {r["converged"]}  '
                   f'max|r| rad {r["max_r_rad"]:.1e}  r 1st conv {r["r_first_conv"]:+.4f}  '

@@ -29,7 +29,7 @@ Work in a new module, `picaso/rcb_nlp.py`, without changing `t_start`, `profile`
 | Indicator NLP (`RCNLP`) and optimality checks | Done, then removed: it can't select the RCB (see progress §2). |
 | Continuous RCB pressure (`RCBPressureSystem`) | Works: in reduced space it finds PICASO's RCB exactly in both models. Full-space IPOPT is unreliable (3/6 starts). |
 | Squared-flux penalty, fixed-RCB Newton root | Done. Locally optimal points aren't unique (see progress). |
-| Chemistry/opacity updates | Done, in a single reduced-space solve (`solve_rce`): chemistry at every iterate, Broyden-corrected Jacobian. 3–20× faster than `climate()`; same RCB at 1000 K and 2000 K, one layer shallower at 1500 K; wrong where PICASO has a detached zone. The exact opacity term in the Jacobian is in progress. |
+| Chemistry/opacity updates | Done, in a single reduced-space solve (`solve_rce`): exact Jacobian including d(opacity)/dT (validated against finite differences), Broyden updates, chemistry refreshed by a trust-region/Eisenstat–Walker heuristic. 9–13× faster than `climate()`; same RCB at 1000 K and 2000 K, one layer shallower at 1500 K; wrong where PICASO has a detached zone. |
 | `_climate_setup` / `climate_nlp` | Not started |
 | Cold start from an isothermal guess | Not started |
 | Faster Jacobian (exact, using linearity in the Planck function) | Done, opt-in, also in `t_start` (`climate.JACOBIAN_METHOD`): the Jacobian is about 20× faster and exact, and full `climate()` runs are 2–2.7× faster. |

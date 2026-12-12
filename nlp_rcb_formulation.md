@@ -82,8 +82,10 @@ Everything is exact.
    Intermediate levels are solved loosely (|G| < 1e-4). A level is tightened when its deciding quantity is close to zero, and the answer is always solved to the final tolerance.
 
 **Chemistry and opacities.** `solve_rce` uses `CoupledFluxResidual`, which recomputes chemistry and opacities at every T the solver evaluates. So r, G and the stability tests are self-consistent at every iterate; there is no outer loop.
-- The Jacobian ∂G/∂y uses the exact frozen-opacity flux Jacobian, corrected after each Newton step by a Broyden rank-1 update (`broyden=True`). That update approximately accounts for d(opacity)/dT.
-- An exact version of that term is in progress: forward-mode derivatives of the thermal solver with respect to each layer's dtau, w0 and cosb (`_thermal_jacobian_full`), times their T-derivatives from the chemistry and opacity tables.
+- The flux Jacobian includes d(opacity)/dT exactly. It combines forward-mode derivatives of the thermal solver with respect to each layer's dtau, w0 and cosb (`thermal_flux_jacobian_full`) with their T-derivatives from the chemistry and opacity tables (`CoupledFluxResidual.optical_derivatives`). It is computed once per Newton solve and then Broyden-updated.
+- By default (`refresh='lazy'`), chemistry and opacities are not refreshed at every T. Between refreshes the residual is the linearized model r_frozen(T; T_ref) + J_opa (T − T_ref).
+  - A refresh happens when the model residual falls below a fraction of the opacity term, when T leaves a trust radius around T_ref, or when the model says converged.
+  - Every solve ends on a fresh point, so r, G and the stability tests at every accepted point use chemistry at that point's T.
 
 The optimum generally sits exactly on a grid level, because r just below the RCB changes sign between consecutive layers. The answer is then the same as PICASO's discrete RCB, at no extra cost.
 

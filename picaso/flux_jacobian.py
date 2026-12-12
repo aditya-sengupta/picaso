@@ -679,3 +679,24 @@ def _blackbody_integrated(T, wave, dwave):
                 nu = wave[i] + kk * dwave[i] / (2.0 * nbb)
                 out[j, i] += 2 * h * c**2 * nu**3 / (np.exp(h * c * nu / k / T[j]) - 1.0)
     return out / (2 * nbb + 1.0)
+
+
+def thermal_flux_jacobian_full(Atmosphere, OpacityWEd, OpacityNoEd, ScatteringPhase, Disco, Opagrid,
+                               dDTAU, dW0, dCOSB, T=None, nblocks=1):
+    """
+    As thermal_flux_jacobian, plus the optical properties' temperature dependence: dDTAU, dW0,
+    dCOSB have shape (nlayer, nwno, ngauss, 2) (derivatives of each layer's DTAU, W0_no_raman,
+    COSB with respect to its upper [..., 0] and lower [..., 1] level temperature).
+    """
+    T = np.ascontiguousarray(Atmosphere.t_level if T is None else T, dtype=float)
+    P = np.ascontiguousarray(Atmosphere.p_level, dtype=float)
+    ng, nt = Disco.ng, Disco.nt
+    sym = 1.0 if nt == 1 else 1.0 / (2 * np.pi)
+    ang_w = np.ascontiguousarray(np.outer(np.asarray(Disco.gweight, float), np.asarray(Disco.tweight, float)) * sym)
+    ubar1 = np.ascontiguousarray(np.asarray(Disco.ubar1, float).reshape(ng, nt))
+    sr = float(np.asarray(ScatteringPhase.surf_reflect).ravel()[0])
+    c = np.ascontiguousarray
+    return _thermal_jacobian_full(T, P, c(Opagrid.wno, dtype=float), c(Opagrid.delta_wno, dtype=float),
+                                  c(OpacityNoEd.DTAU, dtype=float), c(OpacityWEd.W0_no_raman, dtype=float),
+                                  c(OpacityNoEd.COSB, dtype=float), c(dDTAU), c(dW0), c(dCOSB),
+                                  c(Opagrid.gauss_wts, dtype=float), ubar1, ang_w, sr, nblocks)

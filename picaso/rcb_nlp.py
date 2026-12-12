@@ -345,8 +345,10 @@ class RCBPressureSystem:
     r >= 0 there.
     """
 
-    def __init__(self, fr, adiabat, at='top', kappa=1.0):
+    def __init__(self, fr, adiabat, at='top', kappa=1.0, jacobian_method=None):
         self.fr, self.adiabat, self.at, self.kappa = fr, adiabat, at, kappa
+        # flux Jacobian: 'full' (with d(opacity)/dT) for a CoupledFluxResidual, else 'analytic'
+        self.jacobian_method = jacobian_method or ('full' if isinstance(fr, CoupledFluxResidual) else 'analytic')
         self.P = np.asarray(fr.pressure, dtype=float)
         self.lnP = np.log(self.P)
         self.dlnP = np.diff(self.lnP)
@@ -373,7 +375,7 @@ class RCBPressureSystem:
     def jacobian(self, lnT, s):
         """(G, dG/dlnT [N x N], dG/ds [N]) with the exact flux Jacobian."""
         T, r, nabla, g, dg_lo, dg_hi, f, df = self.parts(lnT, s)
-        Jr = self.fr.jacobian(T, method='analytic') * T[None, :]   # dr/dlnT
+        Jr = self.fr.jacobian(T, method=self.jacobian_method) * T[None, :]   # dr/dlnT
         self.n_jac += 1
         N, k = self.N, self.kappa
         G = np.empty(N)
@@ -404,6 +406,8 @@ class RCBPressureSystem:
         out, and each iteration costs one residual instead of one Jacobian. If the line search
         fails, the exact Jacobian is recomputed once before giving up.
         """
+        if getattr(self.fr, 'lazy', False):
+            return self._solve_lazy(s, lnT0, tol=tol, max_iter=max_iter, max_dlnT=max_dlnT, broyden=broyden)
         lnT = np.array(lnT0, dtype=float)
         G = self.residual(lnT, s)
         hist = [float(np.max(np.abs(G)))]
@@ -433,6 +437,111 @@ class RCBPressureSystem:
             lnT, G = lnT + dy, G_new
             hist.append(float(np.max(np.abs(G))))
         return lnT, dict(max_abs_G=hist[-1], iterations=len(hist) - 1)
+
+    def _solve_lazy(self, s, lnT0, tol=1e-10, max_iter=30, max_dlnT=0.3, broyden=False,
+                    eta0=0.3, eta_min=0.05, eta_max=0.5, ew_gamma=0.9, radius_bounds=(0.005, 0.3)):
+        """
+        Newton on G(.; s) = 0 when self.fr is a LazyCoupledFluxResidual: steps use the linearized
+        opacity model, and chemistry/opacities are refreshed (at the current T) when
+
+          1. the model residual is already below eta * (the opacity change the model is
+             extrapolating), |G_model| <= eta * |f * J_opa (T - T_ref)|: further frozen steps would
+             only polish a stale model (inexact Newton). eta follows Eisenstat-Walker,
+             eta = gamma (|G_k| / |G_k-1|)^2 over the true residuals at successive refreshes;
+          2. T has drifted the trust radius from T_ref, max|ln T - ln T_ref| >= radius;
+          3. the model says converged (|G_model| < tol), or its line search fails.
+
+        At each refresh rho = (actual decrease of the true |G|) / (decrease the model predicted)
+        since the phase began; rho > 0.75 at the radius doubles it, rho < 0.25 halves it, and a
+        true |G| above the phase's starting value rejects the phase (back to its start, radius / 4).
+        The solve always ends on a fresh point, so stability decisions see current chemistry.
+        """
+        fr = self.fr
+        lo, hi = radius_bounds
+        f, _ = radiative_fraction(s, self.lnP)
+        w = np.concatenate([[1.0], f])           # dG/dr row weights
+
+        def gnorm(G):
+            return float(np.max(np.abs(G)))
+
+        lnT = np.array(lnT0, dtype=float)
+        G = self.residual(lnT, s)
+        phase_start, G_start = lnT.copy(), gnorm(G)   # model value at the phase start
+        G_true_prev = None
+        eta = eta0
+        J = None
+        refreshed_J = False
+        its = 0
+        force = False
+        while True:
+            T = np.exp(lnT)
+            fresh = fr.is_fresh(T)
+            Gn = gnorm(G)
+            if fresh and Gn < tol:
+                break
+            if not fresh:
+                drift = float(np.max(np.abs(lnT - np.log(fr.T_ref))))
+                stale = float(np.max(np.abs(w * fr.opacity_change(T))))
+                if force or Gn < tol or Gn <= eta * stale or drift >= 0.999 * fr.radius or its >= max_iter:
+                    force = False
+                    G_model = Gn
+                    new_opa = fr.refresh(T)
+                    G = self.residual(lnT, s)
+                    Gt = gnorm(G)
+                    if Gt > G_start and not np.array_equal(lnT, phase_start):
+                        # the model misled us: back to the phase start, with a smaller radius
+                        fr.radius = max(lo, 0.25 * fr.radius)
+                        lnT = phase_start.copy()
+                        fr.refresh(np.exp(lnT), opacity_jacobian=True)
+                        G = self.residual(lnT, s)
+                        phase_start, G_start, J = lnT.copy(), gnorm(G), None
+                        continue
+                    pred = G_start - G_model
+                    rho = (G_start - Gt) / pred if pred > 0 else 1.0
+                    if rho > 0.75 and drift >= 0.999 * fr.radius:
+                        fr.radius = min(hi, 2.0 * fr.radius)
+                    elif rho < 0.25:
+                        fr.radius = max(lo, 0.5 * fr.radius)
+                        if not new_opa:     # the kept opacity Jacobian may be what missed
+                            fr.refresh(T, opacity_jacobian=True)
+                            new_opa = True
+                    if G_true_prev:
+                        eta = min(eta_max, max(eta_min, ew_gamma * (Gt / G_true_prev)**2))
+                    G_true_prev = Gt
+                    phase_start, G_start = lnT.copy(), Gt
+                    if new_opa or not broyden:
+                        J = None            # otherwise Broyden keeps updating across the refresh
+                    continue
+            if its >= max_iter:
+                break
+            if J is None or not broyden:
+                G, J, _ = self.jacobian(lnT, s)
+                refreshed_J = True
+            step = np.linalg.solve(J, -G)
+            drift = float(np.max(np.abs(lnT - np.log(fr.T_ref))))
+            cap = min(max_dlnT, max(fr.radius - drift, 0.25 * fr.radius))
+            step *= min(1.0, cap / np.max(np.abs(step)))
+            alpha = 1.0
+            while True:
+                G_new = self.residual(lnT + alpha * step, s)
+                if gnorm(G_new) < (1 - 1e-4 * alpha) * Gn or alpha < 1e-6:
+                    break
+                alpha *= 0.5
+            its += 1
+            if alpha < 1e-6:
+                if broyden and not refreshed_J:
+                    J = None
+                    continue
+                if not fresh:
+                    force = True
+                    continue
+                break
+            dy = alpha * step
+            if broyden:
+                J = J + np.outer(G_new - G - J @ dy, dy) / (dy @ dy)
+                refreshed_J = False
+            lnT, G = lnT + dy, G_new
+        return lnT, dict(max_abs_G=gnorm(G), iterations=its)
 
     def tangent(self, lnT, s):
         """d lnT / ds along the solution curve: -(dG/dlnT)^{-1} dG/ds."""
@@ -668,9 +777,8 @@ class CoupledFluxResidual:
     jacobian(T, method), pressure), so RCBPressureSystem uses it unchanged.
 
     Every new T rebuilds the atmosphere (bundle.add_pt, premix_atmosphere, calculate_atm) via
-    FluxResidual.from_bundle. jacobian() is the exact *frozen-opacity* Jacobian at T: it leaves
-    out d(opacity)/dT, so Newton on the coupled residual is an inexact Newton (linear
-    convergence), with the line search on the coupled |G| controlling the step.
+    FluxResidual.from_bundle. jacobian() defaults to the full Jacobian, including d(opacity)/dT
+    from the chemistry/opacity tables; method='analytic' gives the frozen-opacity one.
     """
 
     def __init__(self, bundle, opacityclass, T0, nblocks=1):
@@ -692,13 +800,128 @@ class CoupledFluxResidual:
         T = np.asarray(T, dtype=float)
         return self._at(T)(T)
 
-    def jacobian(self, T, method='analytic', **kwargs):
+    @staticmethod
+    def _props(fr):
+        return (np.array(fr.OpacityNoEd.DTAU, dtype=float), np.array(fr.OpacityWEd.W0_no_raman, dtype=float),
+                np.array(fr.OpacityNoEd.COSB, dtype=float))
+
+    def optical_derivatives(self, T, rel_step=1e-4):
+        """
+        d(DTAU, W0_no_raman, COSB)/dT for every layer with respect to its two bounding levels,
+        through the whole chemistry/opacity pipeline (Visscher chemistry table, premixed
+        k-table interpolation in (1/T, log P), continuum tables, layer averaging, column mass).
+
+        Layer i depends only on levels i and i+1, so perturbing all even (or all odd) levels at
+        once moves each layer through exactly one of its levels. Central differences over the
+        two colorings give every derivative from 4 table evaluations.
+        Returns three arrays of shape (nlayer, nwno, ngauss, 2): [..., 0] = d/dT_i, [..., 1] = d/dT_{i+1}.
+        """
         T = np.asarray(T, dtype=float)
-        return self._at(T).jacobian(T, method=method, **kwargs)
+        nlev = len(T)
+        nlay = nlev - 1
+        h = rel_step * T
+        out = None
+        for parity in (0, 1):
+            mask = (np.arange(nlev) % 2 == parity).astype(float)
+            plus = self._props(FluxResidual.from_bundle(self.bundle, self.opacityclass, temperature=T + h * mask))
+            minus = self._props(FluxResidual.from_bundle(self.bundle, self.opacityclass, temperature=T - h * mask))
+            self.n_rebuilds += 2
+            if out is None:
+                out = [np.zeros(a.shape + (2,)) for a in plus]
+            for i in range(nlay):
+                k = i if i % 2 == parity else i + 1      # the level of layer i that moved
+                c = k - i
+                for o, ap, am in zip(out, plus, minus):
+                    o[i, ..., c] = (ap[i] - am[i]) / (2 * h[k])
+        self._T = None   # the bundle now holds a perturbed T; force a rebuild on the next call
+        return out
+
+    def jacobian(self, T, method='full', **kwargs):
+        """
+        dr/dT. method='full' (default): exact two-stream derivative including the temperature
+        dependence of the optical properties (optical_derivatives). 'analytic': frozen opacities.
+        'fd': forward differences with frozen opacities.
+        """
+        T = np.asarray(T, dtype=float)
+        if method != 'full':
+            return self._at(T).jacobian(T, method=method, **kwargs)
+        from .flux_jacobian import thermal_flux_jacobian_full
+        dprops = self.optical_derivatives(T, **kwargs)
+        fr = self._at(T)
+        if fr.do_holes:
+            raise NotImplementedError("full Jacobian with patchy clouds")
+        Jlev, Jmid = thermal_flux_jacobian_full(fr.Atmosphere, fr.OpacityWEd, fr.OpacityNoEd, fr.ScatteringPhase,
+                                                fr.Disco, fr.Opagrid, *dprops, T=T, nblocks=self.nblocks)
+        J = np.empty((fr.nlevel, fr.nlevel))
+        J[0] = Jlev[0]
+        J[1:] = Jmid[:-1]
+        return fr.rfaci * J / fr.norm
+
+
+class LazyCoupledFluxResidual(CoupledFluxResidual):
+    """
+    The coupled residual, with chemistry and opacities refreshed only when needed.
+
+    Between refreshes it is the linearized model
+        r_model(T) = r_frozen(T; T_ref) + J_opa (T - T_ref),
+    where r_frozen has chemistry/opacities frozen at T_ref and J_opa = J_full - J_frozen (both
+    at T_ref) is the opacity part of the exact Jacobian. At T = T_ref the model, its value and
+    its Jacobian, equal the coupled residual's. RCBPressureSystem.solve decides when to refresh
+    (see _solve_lazy); `radius` is the trust radius in max|ln T - ln T_ref|, kept across solves.
+    """
+    lazy = True
+
+    def __init__(self, bundle, opacityclass, T0, nblocks=1, radius=0.05, keep_opacity_jacobian=True,
+                 opa_radius=0.1):
+        super().__init__(bundle, opacityclass, T0, nblocks=nblocks)
+        self.radius = radius
+        self.keep_opacity_jacobian, self.opa_radius = keep_opacity_jacobian, opa_radius
+        self.n_refresh = 0
+        self.n_opa_jac = 0
+        self.T_ref = self.T_opa = None
+        self.refresh(np.asarray(T0, dtype=float))
+
+    def refresh(self, T, opacity_jacobian=None):
+        """
+        Re-evaluate chemistry/opacities at T (one rebuild). The opacity Jacobian J_opa is kept
+        from an earlier refresh (cheap refresh) unless opacity_jacobian=True, keep_opacity_jacobian
+        is False, or T has moved more than opa_radius in ln T since J_opa was computed.
+        """
+        T = np.array(T, dtype=float)
+        if opacity_jacobian is None:
+            opacity_jacobian = (not self.keep_opacity_jacobian or self.T_opa is None
+                                or np.max(np.abs(np.log(T / self.T_opa))) > self.opa_radius)
+        if opacity_jacobian:
+            J_full = CoupledFluxResidual.jacobian(self, T, method='full')
+            fr = self._at(T)
+            self.J_opa = J_full - fr.jacobian(T, method='analytic')
+            self.T_opa = T
+            self.n_opa_jac += 1
+        else:
+            fr = self._at(T)
+        self.fr_ref, self.T_ref = fr, T
+        self.n_refresh += 1
+        return opacity_jacobian
+
+    def is_fresh(self, T):
+        return self.T_ref is not None and np.array_equal(np.asarray(T, dtype=float), self.T_ref)
+
+    def opacity_change(self, T):
+        """J_opa (T - T_ref): the linearized change in r from the opacities since T_ref."""
+        return self.J_opa @ (np.asarray(T, dtype=float) - self.T_ref)
+
+    def __call__(self, T):
+        T = np.asarray(T, dtype=float)
+        return self.fr_ref(T) + self.opacity_change(T)
+
+    def jacobian(self, T, method=None, **kwargs):
+        T = np.asarray(T, dtype=float)
+        return self.fr_ref.jacobian(T, method='analytic') + self.J_opa
 
 
 def solve_rce(bundle, opacityclass, T0, rcb_level0, adiabat, nblocks=1, kappa=1.0, G_tol=1e-7,
-              newton_max_iter=80, broyden=True, verbose=True):
+              newton_max_iter=80, jacobian='full', broyden=True, refresh='lazy', keep_opacity_jacobian=True,
+              verbose=True):
     """
     Radiative-convective equilibrium with a continuous RCB pressure and chemistry/opacities
     consistent with T, in one reduced-space solve (no separate inner/outer loops): the
@@ -706,12 +929,25 @@ def solve_rce(bundle, opacityclass, T0, rcb_level0, adiabat, nblocks=1, kappa=1.
     sees chemistry and opacities at its own T.
 
     `bundle` must have gravity, effective_temp, inputs_climate and atmosphere (chemistry) set.
+    jacobian='full' (default): exact Newton, with d(opacity)/dT from the chemistry/opacity
+    tables. jacobian='analytic': frozen-opacity Jacobian. broyden=True (default): the Jacobian
+    is computed once per Newton solve and then Broyden-updated (fastest in tests with either).
+    refresh='lazy' (default, needs jacobian='full'): chemistry/opacities are refreshed only when
+    RCBPressureSystem._solve_lazy's heuristic asks, and a refresh keeps the previous opacity
+    Jacobian unless the model's prediction missed or T moved > 10% since it was computed
+    (keep_opacity_jacobian=False recomputes it at every refresh). refresh='every': at every T.
     """
     import time
     t0 = time.perf_counter()
-    fr = CoupledFluxResidual(bundle, opacityclass, T0, nblocks=nblocks)
+    if refresh == 'lazy':
+        if jacobian != 'full':
+            raise ValueError("refresh='lazy' needs jacobian='full'")
+        fr = LazyCoupledFluxResidual(bundle, opacityclass, T0, nblocks=nblocks,
+                                     keep_opacity_jacobian=keep_opacity_jacobian)
+    else:
+        fr = CoupledFluxResidual(bundle, opacityclass, T0, nblocks=nblocks)
     P = np.asarray(fr.pressure, dtype=float)
-    system = RCBPressureSystem(fr, adiabat, at='top', kappa=kappa)
+    system = RCBPressureSystem(fr, adiabat, at='top', kappa=kappa, jacobian_method=jacobian)
     lnT, s, info = solve_rcb_pressure(system, np.log(np.asarray(T0, dtype=float)), np.log(P[rcb_level0]),
                                       G_tol=G_tol, newton_max_iter=newton_max_iter, broyden=broyden,
                                       verbose=verbose)
@@ -721,4 +957,5 @@ def solve_rce(bundle, opacityclass, T0, rcb_level0, adiabat, nblocks=1, kappa=1.
                 refinements=info['refinements'],
                 newton_its=info['newton_its'], tangents=info['tangents'], halvings=info['halvings'],
                 flux_calls=system.n_flux, jacobians=system.n_jac, chemistry_rebuilds=fr.n_rebuilds,
+                refreshes=getattr(fr, 'n_refresh', None), opacity_jacobians=getattr(fr, 'n_opa_jac', None),
                 wall=time.perf_counter() - t0)
