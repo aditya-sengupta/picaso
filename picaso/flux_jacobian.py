@@ -985,3 +985,495 @@ def thermal_net_fluxes(T, P, wno, dwni, DTAU, W0, COSB, gauss_wts, ubar1, gweigh
                         Flev[i] += wt * fp
                     Ftop[w] += wt * fp
     return Flev, Fmid, Ftop
+
+
+# ============================================================================================
+# Full Jacobian with a cloud that depends on the whole temperature profile
+# ============================================================================================
+# Every layer quantity of get_thermal_1d depends on five per-layer "primitives": the layer's dtau,
+# w0 and cosb, and the Planck function at its top and bottom levels. _jac_full_one_wavelength
+# carries tangents whose layer part is local (layer i moves only with T_i and T_{i+1}). A cloud
+# computed from the whole profile (virga: condensation, sedimentation, Kzz from the fluxes) makes
+# layer i's dtau, w0 and cosb depend on every T_j. Here the layer-level derivatives are taken with
+# respect to the five primitives, and every place a layer feeds the dense (one column per level)
+# tangents contracts them with the primitives' derivatives: the local ones as before, plus the
+# cloud's dense E[q, i, :] for the layers that have cloud. One pass over the spectrum gives the
+# whole Jacobian, cloud included, for about the cost of one _thermal_jacobian_full call.
+NPRIM = 5   # dtau, w0, cosb, B(top level), B(bottom level)
+
+
+@njit(cache=True)
+def _contract(out, f, s, i, E, cloudy, Ddt, Dw0, Dcb, dB):
+    """out[j] += f * sum_p s[p] * d(primitive p of layer i)/dT_j, for every level j."""
+    if cloudy[i]:
+        a0 = f * s[0]
+        a1 = f * s[1]
+        a2 = f * s[2]
+        for j in range(out.shape[0]):
+            out[j] += a0 * E[0, i, j] + a1 * E[1, i, j] + a2 * E[2, i, j]
+    for c in range(2):
+        out[i + c] += f * (s[0] * Ddt[i, c] + s[1] * Dw0[i, c] + s[2] * Dcb[i, c])
+    out[i] += f * s[3] * dB[i]
+    out[i + 1] += f * s[4] * dB[i + 1]
+
+
+@njit(cache=True)
+def _jac_cloud_one_wavelength(dt, w0, cb, Bv, dB, Ddt, Dw0, Dcb, E, cloudy, p0, p1, ubar1, ang_w, sr,
+                              Jlev, Jmid, scale, Flev, Fmid, Rd, DS, Xd, Gd, Hd, Jd, Kd, EA, EAM, fm_d, fp_d):
+    """
+    As _jac_full_one_wavelength, with layer i's (dtau, w0, cosb) also moving with every level T_j
+    by E[:, i, j] (layers with cloudy[i] only). Ddt, Dw0, Dcb: (nlay, 2) local derivatives at
+    fixed cloud; E: (3, nlay, nlevel). Same accumulation into Jlev, Jmid, Flev, Fmid.
+    """
+    nlay = dt.shape[0]
+    N = nlay + 1
+    L = 2 * nlay
+    NP = NPRIM
+    twopi = 2.0 * PI
+    mu = MU1
+
+    # ---------------- layer quantities and their derivatives w.r.t. the primitives (nlay, NP)
+    g1 = 2.0 - w0 * (1 + cb)
+    g2 = w0 * (1 - cb)
+    lam = np.sqrt(g1**2 - g2**2)
+    gam = (g1 - lam) / g2
+    gpg = 1.0 / (g1 + g2)
+    lt = lam * dt
+    ex = np.minimum(lt, 35.0)
+    ep = np.exp(ex)
+    em = 1.0 / ep
+    epm = np.exp(0.5 * ex)
+    emm = 1.0 / epm
+    b0 = Bv[:-1].copy()
+    b1 = (Bv[1:] - Bv[:-1]) / dt
+
+    U = np.zeros((nlay, NP))                 # d dtau / d primitive
+    g1_d = np.zeros((nlay, NP)); g2_d = np.zeros((nlay, NP)); lam_d = np.zeros((nlay, NP))
+    gam_d = np.zeros((nlay, NP)); gpg_d = np.zeros((nlay, NP)); ex_d = np.zeros((nlay, NP))
+    ep_d = np.zeros((nlay, NP)); em_d = np.zeros((nlay, NP)); epm_d = np.zeros((nlay, NP))
+    emm_d = np.zeros((nlay, NP)); b0_d = np.zeros((nlay, NP)); b1_d = np.zeros((nlay, NP))
+    for i in range(nlay):
+        U[i, 0] = 1.0
+        b0_d[i, 3] = 1.0
+        for p in range(NP):
+            dw = 1.0 if p == 1 else 0.0
+            dc = 1.0 if p == 2 else 0.0
+            g1_d[i, p] = -dw * (1 + cb[i]) - w0[i] * dc
+            g2_d[i, p] = dw * (1 - cb[i]) - w0[i] * dc
+            lam_d[i, p] = (g1[i] * g1_d[i, p] - g2[i] * g2_d[i, p]) / lam[i]
+            gam_d[i, p] = ((g1_d[i, p] - lam_d[i, p]) * g2[i] - (g1[i] - lam[i]) * g2_d[i, p]) / g2[i]**2
+            gpg_d[i, p] = -(g1_d[i, p] + g2_d[i, p]) * gpg[i]**2
+            ex_d[i, p] = (lam_d[i, p] * dt[i] + lam[i] * U[i, p]) if lt[i] < 35.0 else 0.0
+            ep_d[i, p] = ep[i] * ex_d[i, p]
+            em_d[i, p] = -em[i] * ex_d[i, p]
+            epm_d[i, p] = 0.5 * epm[i] * ex_d[i, p]
+            emm_d[i, p] = -0.5 * emm[i] * ex_d[i, p]
+            dBp = -1.0 if p == 3 else (1.0 if p == 4 else 0.0)
+            b1_d[i, p] = dBp / dt[i] - b1[i] * U[i, p] / dt[i]
+
+    gm = gpg - mu
+    cpu = twopi * mu * (b0 + b1 * gpg)
+    cmu = twopi * mu * (b0 - b1 * gpg)
+    cpd = twopi * mu * (b0 + b1 * dt + b1 * gpg)
+    cmd = twopi * mu * (b0 + b1 * dt - b1 * gpg)
+    a1 = twopi * (b0 + b1 * gm)
+    a2 = twopi * b1
+    s1 = twopi * (b0 - b1 * gm)
+    s2 = twopi * b1
+    cpu_d = np.zeros((nlay, NP)); cmu_d = np.zeros((nlay, NP)); cpd_d = np.zeros((nlay, NP))
+    cmd_d = np.zeros((nlay, NP)); a1_d = np.zeros((nlay, NP)); a2_d = np.zeros((nlay, NP))
+    s1_d = np.zeros((nlay, NP)); s2_d = np.zeros((nlay, NP))
+    for i in range(nlay):
+        for p in range(NP):
+            bg = b1_d[i, p] * gpg[i] + b1[i] * gpg_d[i, p]
+            bt = b1_d[i, p] * dt[i] + b1[i] * U[i, p]
+            cpu_d[i, p] = twopi * mu * (b0_d[i, p] + bg)
+            cmu_d[i, p] = twopi * mu * (b0_d[i, p] - bg)
+            cpd_d[i, p] = twopi * mu * (b0_d[i, p] + bt + bg)
+            cmd_d[i, p] = twopi * mu * (b0_d[i, p] + bt - bg)
+            bm = b1_d[i, p] * gm[i] + b1[i] * gpg_d[i, p]
+            a1_d[i, p] = twopi * (b0_d[i, p] + bm)
+            a2_d[i, p] = twopi * b1_d[i, p]
+            s1_d[i, p] = twopi * (b0_d[i, p] - bm)
+            s2_d[i, p] = twopi * b1_d[i, p]
+
+    e1 = ep + gam * em
+    e2 = ep - gam * em
+    e3 = gam * ep + em
+    e4 = gam * ep - em
+    e1_d = ep_d + gam_d * em.reshape(-1, 1) + gam.reshape(-1, 1) * em_d
+    e2_d = ep_d - gam_d * em.reshape(-1, 1) - gam.reshape(-1, 1) * em_d
+    e3_d = gam_d * ep.reshape(-1, 1) + gam.reshape(-1, 1) * ep_d + em_d
+    e4_d = gam_d * ep.reshape(-1, 1) + gam.reshape(-1, 1) * ep_d - em_d
+
+    rho = p0 / (p1 - p0)
+    tau_top = dt[0] * rho
+
+    # ---------------- tridiagonal system: values, and the derivatives of each row w.r.t. the
+    # primitives of its two layers lo(r) (slots 0..NP-1) and lo(r) + 1 (slots NP..2NP-1),
+    # lo(r) = max(r - 1, 0) // 2
+    A = np.zeros(L); Bm = np.zeros(L); C = np.zeros(L); D = np.zeros(L)
+    Ab = np.zeros((L, 2 * NP)); Bb = np.zeros((L, 2 * NP)); Cb = np.zeros((L, 2 * NP)); Db = np.zeros((L, 2 * NP))
+    ett = np.exp(-tau_top / mu)
+    Bm[0] = gam[0] + 1.0
+    C[0] = gam[0] - 1.0
+    D[0] = (1.0 - ett) * Bv[0] * PI - cmu[0]
+    for p in range(NP):
+        Bb[0, p] += gam_d[0, p]
+        Cb[0, p] += gam_d[0, p]
+        Db[0, p] += ett * (U[0, p] * rho / mu) * Bv[0] * PI - cmu_d[0, p]
+    Db[0, 3] += (1.0 - ett) * PI
+    for i in range(nlay - 1):
+        gp1 = gam[i + 1]
+        r = 2 * i + 1
+        A[r] = (e1[i] + e3[i]) * (gp1 - 1.0)
+        Bm[r] = (e2[i] + e4[i]) * (gp1 - 1.0)
+        C[r] = 2.0 * (1.0 - gp1**2)
+        D[r] = (gp1 - 1.0) * (cpu[i + 1] - cpd[i]) + (1.0 - gp1) * (cmd[i] - cmu[i + 1])
+        for p in range(NP):
+            ji = p
+            jn = NP + p
+            Ab[r, ji] += (e1_d[i, p] + e3_d[i, p]) * (gp1 - 1.0)
+            Ab[r, jn] += (e1[i] + e3[i]) * gam_d[i + 1, p]
+            Bb[r, ji] += (e2_d[i, p] + e4_d[i, p]) * (gp1 - 1.0)
+            Bb[r, jn] += (e2[i] + e4[i]) * gam_d[i + 1, p]
+            Cb[r, jn] += -4.0 * gp1 * gam_d[i + 1, p]
+            Db[r, jn] += (gam_d[i + 1, p] * (cpu[i + 1] - cpd[i]) + (gp1 - 1.0) * cpu_d[i + 1, p]
+                          - gam_d[i + 1, p] * (cmd[i] - cmu[i + 1]) - (1.0 - gp1) * cmu_d[i + 1, p])
+            Db[r, ji] += -(gp1 - 1.0) * cpd_d[i, p] + (1.0 - gp1) * cmd_d[i, p]
+        r = 2 * i + 2
+        A[r] = 2.0 * (1.0 - gam[i]**2)
+        Bm[r] = (e1[i] - e3[i]) * (gp1 + 1.0)
+        C[r] = (e1[i] + e3[i]) * (gp1 - 1.0)
+        D[r] = e3[i] * (cpu[i + 1] - cpd[i]) + e1[i] * (cmd[i] - cmu[i + 1])
+        for p in range(NP):
+            ji = p
+            jn = NP + p
+            Ab[r, ji] += -4.0 * gam[i] * gam_d[i, p]
+            Bb[r, ji] += (e1_d[i, p] - e3_d[i, p]) * (gp1 + 1.0)
+            Bb[r, jn] += (e1[i] - e3[i]) * gam_d[i + 1, p]
+            Cb[r, ji] += (e1_d[i, p] + e3_d[i, p]) * (gp1 - 1.0)
+            Cb[r, jn] += (e1[i] + e3[i]) * gam_d[i + 1, p]
+            Db[r, ji] += (e3_d[i, p] * (cpu[i + 1] - cpd[i]) - e3[i] * cpd_d[i, p]
+                          + e1_d[i, p] * (cmd[i] - cmu[i + 1]) + e1[i] * cmd_d[i, p])
+            Db[r, jn] += e3[i] * cpu_d[i + 1, p] - e1[i] * cmu_d[i + 1, p]
+    k = nlay - 1
+    A[L - 1] = e1[k] - sr * e3[k]
+    Bm[L - 1] = e2[k] - sr * e4[k]
+    b_surf = (Bv[N - 1] + b1[k] * mu) * PI
+    D[L - 1] = b_surf - cpd[k] + sr * cmd[k]
+    for p in range(NP):
+        Ab[L - 1, p] += e1_d[k, p] - sr * e3_d[k, p]
+        Bb[L - 1, p] += e2_d[k, p] - sr * e4_d[k, p]
+        Db[L - 1, p] += b1_d[k, p] * mu * PI - cpd_d[k, p] + sr * cmd_d[k, p]
+    Db[L - 1, 4] += PI
+
+    # ---------------- solve M X = D; then M X_d = D_d - M_d X, contracted to one column per level
+    AS = np.zeros(L)
+    XF = np.zeros(L)
+    DSv = np.zeros(L)
+    XF[L - 1] = 1.0 / Bm[L - 1]
+    AS[L - 1] = A[L - 1] * XF[L - 1]
+    DSv[L - 1] = D[L - 1] * XF[L - 1]
+    for i in range(L - 2, -1, -1):
+        XF[i] = 1.0 / (Bm[i] - C[i] * AS[i + 1])
+        AS[i] = A[i] * XF[i]
+        DSv[i] = (D[i] - C[i] * DSv[i + 1]) * XF[i]
+    X = np.zeros(L)
+    X[0] = DSv[0]
+    for i in range(1, L):
+        X[i] = DSv[i] - AS[i] * X[i - 1]
+    Rs = np.zeros(2 * NP)
+    for r in range(L):
+        for s_ in range(2 * NP):
+            v = Bb[r, s_] * X[r]
+            if r > 0:
+                v += Ab[r, s_] * X[r - 1]
+            if r < L - 1:
+                v += Cb[r, s_] * X[r + 1]
+            Rs[s_] = Db[r, s_] - v
+        lo = (r - 1) // 2 if r > 0 else 0
+        for j in range(N):
+            Rd[r, j] = 0.0
+        _contract(Rd[r], 1.0, Rs[:NP], lo, E, cloudy, Ddt, Dw0, Dcb, dB)
+        if r > 0 and r < L - 1:
+            _contract(Rd[r], 1.0, Rs[NP:], lo + 1, E, cloudy, Ddt, Dw0, Dcb, dB)
+    for j in range(N):
+        DS[L - 1, j] = Rd[L - 1, j] * XF[L - 1]
+    for i in range(L - 2, -1, -1):
+        c_ = C[i]
+        x = XF[i]
+        for j in range(N):
+            DS[i, j] = (Rd[i, j] - c_ * DS[i + 1, j]) * x
+    for j in range(N):
+        Xd[0, j] = DS[0, j]
+    for i in range(1, L):
+        a_ = AS[i]
+        for j in range(N):
+            Xd[i, j] = DS[i, j] - a_ * Xd[i - 1, j]
+
+    # ---------------- Toon table-3 coefficients and their dense tangents
+    pos = X[0::2] + X[1::2]
+    neg = X[0::2] - X[1::2]
+    Gc = 1.0 / mu - lam
+    Hc = gam * (lam + 1.0 / mu)
+    Gv = Gc * pos; Hv = Hc * neg; Jv = Hc * pos; Kv = Gc * neg
+    sG = np.zeros(NP)
+    sH = np.zeros(NP)
+    for i in range(nlay):
+        gci = Gc[i]; hci = Hc[i]
+        for j in range(N):
+            pd = Xd[2 * i, j] + Xd[2 * i + 1, j]
+            nd = Xd[2 * i, j] - Xd[2 * i + 1, j]
+            Gd[i, j] = gci * pd
+            Hd[i, j] = hci * nd
+            Jd[i, j] = hci * pd
+            Kd[i, j] = gci * nd
+        for p in range(NP):
+            sG[p] = -lam_d[i, p]
+            sH[p] = gam_d[i, p] * (lam[i] + 1.0 / mu) + gam[i] * lam_d[i, p]
+        _contract(Gd[i], pos[i], sG, i, E, cloudy, Ddt, Dw0, Dcb, dB)
+        _contract(Hd[i], neg[i], sH, i, E, cloudy, Ddt, Dw0, Dcb, dB)
+        _contract(Jd[i], pos[i], sH, i, E, cloudy, Ddt, Dw0, Dcb, dB)
+        _contract(Kd[i], neg[i], sG, i, E, cloudy, Ddt, Dw0, Dcb, dB)
+
+    # ---------------- angle sweeps
+    sn = np.zeros(NP)
+    sm = np.zeros(NP)
+    ng, nt = ubar1.shape
+    for ig in range(ng):
+        for it in range(nt):
+            wgt = ang_w[ig, it] * scale
+            if wgt == 0.0:
+                continue
+            iu = ubar1[ig, it]
+            for i in range(nlay):
+                EA[i] = np.exp(-dt[i] / iu)
+                EAM[i] = np.exp(-0.5 * dt[i] / iu)
+            # downward
+            et = np.exp(-tau_top / iu)
+            fm = (1.0 - et) * Bv[0] * twopi
+            for j in range(N):
+                fm_d[j] = 0.0
+            for p in range(NP):
+                sn[p] = 0.0
+            sn[0] = et * (rho / iu) * Bv[0] * twopi
+            sn[3] = (1.0 - et) * twopi
+            _contract(fm_d, 1.0, sn, 0, E, cloudy, Ddt, Dw0, Dcb, dB)
+            for j in range(N):
+                Jlev[0, j] -= wgt * fm_d[j]
+            Flev[0] -= wgt * fm
+            for i in range(nlay):
+                ea = EA[i]
+                eam = EAM[i]
+                dp = lam[i] * iu + 1.0
+                dmn = lam[i] * iu - 1.0
+                cJ = (ep[i] - ea) / dp
+                cK = (ea - em[i]) / dmn
+                cJm = (epm[i] - eam) / dp
+                cKm = (emm[i] - eam) / (-dmn)
+                q1, q2 = 1.0 - ea, iu * ea + dt[i] - iu
+                q1m, q2m = 1.0 - eam, iu * eam + 0.5 * dt[i] - iu
+                new_v = fm * ea + Jv[i] * cJ + Kv[i] * cK + s1[i] * q1 + s2[i] * q2
+                mid_v = fm * eam + Jv[i] * cJm + Kv[i] * cKm + s1[i] * q1m + s2[i] * q2m
+                Fmid[i] -= wgt * mid_v
+                Flev[i + 1] -= wgt * new_v
+                for p in range(NP):                    # d(new, mid)/d(primitive p of layer i)
+                    u = U[i, p]
+                    ea_d = -ea * u / iu
+                    eam_d = -0.5 * eam * u / iu
+                    cJ_d = ((ep_d[i, p] - ea_d) * dp - (ep[i] - ea) * lam_d[i, p] * iu) / dp**2
+                    cK_d = ((ea_d - em_d[i, p]) * dmn - (ea - em[i]) * lam_d[i, p] * iu) / dmn**2
+                    cJm_d = ((epm_d[i, p] - eam_d) * dp - (epm[i] - eam) * lam_d[i, p] * iu) / dp**2
+                    cKm_d = ((emm_d[i, p] - eam_d) * (-dmn) + (emm[i] - eam) * lam_d[i, p] * iu) / dmn**2
+                    sm[p] = (fm * eam_d + Jv[i] * cJm_d + Kv[i] * cKm_d
+                             + s1_d[i, p] * q1m - s1[i] * eam_d
+                             + s2_d[i, p] * q2m + s2[i] * (iu * eam_d + 0.5 * u))
+                    sn[p] = (fm * ea_d + Jv[i] * cJ_d + Kv[i] * cK_d
+                             + s1_d[i, p] * q1 - s1[i] * ea_d
+                             + s2_d[i, p] * q2 + s2[i] * (iu * ea_d + u))
+                if cloudy[i]:
+                    n0 = sn[0]; n1 = sn[1]; n2 = sn[2]; m0 = sm[0]; m1 = sm[1]; m2 = sm[2]
+                    for j in range(N):
+                        e0 = E[0, i, j]; e1_ = E[1, i, j]; e2_ = E[2, i, j]
+                        mid = fm_d[j] * eam + Jd[i, j] * cJm + Kd[i, j] * cKm + m0 * e0 + m1 * e1_ + m2 * e2_
+                        new = fm_d[j] * ea + Jd[i, j] * cJ + Kd[i, j] * cK + n0 * e0 + n1 * e1_ + n2 * e2_
+                        fm_d[j] = new
+                        Jmid[i, j] -= wgt * mid
+                        Jlev[i + 1, j] -= wgt * new
+                else:
+                    for j in range(N):
+                        mid = fm_d[j] * eam + Jd[i, j] * cJm + Kd[i, j] * cKm
+                        new = fm_d[j] * ea + Jd[i, j] * cJ + Kd[i, j] * cK
+                        fm_d[j] = new
+                        Jmid[i, j] -= wgt * mid
+                        Jlev[i + 1, j] -= wgt * new
+                for c in range(2):                     # local: columns i, i+1
+                    j = i + c
+                    dnew = sn[0] * Ddt[i, c] + sn[1] * Dw0[i, c] + sn[2] * Dcb[i, c] + sn[3 + c] * dB[j]
+                    dmid = sm[0] * Ddt[i, c] + sm[1] * Dw0[i, c] + sm[2] * Dcb[i, c] + sm[3 + c] * dB[j]
+                    fm_d[j] += dnew
+                    Jmid[i, j] -= wgt * dmid
+                    Jlev[i + 1, j] -= wgt * dnew
+                fm = new_v
+            # upward
+            fp = (Bv[N - 1] + b1[nlay - 1] * iu) * twopi
+            for j in range(N):
+                fp_d[j] = 0.0
+            for p in range(NP):
+                sn[p] = b1_d[nlay - 1, p] * iu * twopi
+            sn[4] += twopi
+            _contract(fp_d, 1.0, sn, nlay - 1, E, cloudy, Ddt, Dw0, Dcb, dB)
+            for j in range(N):
+                Jlev[N - 1, j] += wgt * fp_d[j]
+            Flev[N - 1] += wgt * fp
+            for i in range(nlay - 1, -1, -1):
+                ea = EA[i]
+                eam = EAM[i]
+                dp = lam[i] * iu + 1.0
+                dmn = lam[i] * iu - 1.0
+                cG = (ep[i] * ea - 1.0) / dmn
+                cH = (1.0 - em[i] * ea) / dp
+                cGm = (ep[i] * eam - epm[i]) / dmn
+                cHm = -(em[i] * eam - emm[i]) / dp
+                q1, q2 = 1.0 - ea, iu - (dt[i] + iu) * ea
+                q1m, q2m = 1.0 - eam, iu + 0.5 * dt[i] - (dt[i] + iu) * eam
+                new_v = fp * ea + Gv[i] * cG + Hv[i] * cH + a1[i] * q1 + a2[i] * q2
+                mid_v = fp * eam + Gv[i] * cGm + Hv[i] * cHm + a1[i] * q1m + a2[i] * q2m
+                Fmid[i] += wgt * mid_v
+                Flev[i] += wgt * new_v
+                for p in range(NP):
+                    u = U[i, p]
+                    ea_d = -ea * u / iu
+                    eam_d = -0.5 * eam * u / iu
+                    cG_d = ((ep_d[i, p] * ea + ep[i] * ea_d) * dmn - (ep[i] * ea - 1.0) * lam_d[i, p] * iu) / dmn**2
+                    cH_d = ((-em_d[i, p] * ea - em[i] * ea_d) * dp - (1.0 - em[i] * ea) * lam_d[i, p] * iu) / dp**2
+                    cGm_d = ((ep_d[i, p] * eam + ep[i] * eam_d - epm_d[i, p]) * dmn
+                             - (ep[i] * eam - epm[i]) * lam_d[i, p] * iu) / dmn**2
+                    cHm_d = -((em_d[i, p] * eam + em[i] * eam_d - emm_d[i, p]) * dp
+                              - (em[i] * eam - emm[i]) * lam_d[i, p] * iu) / dp**2
+                    sm[p] = (fp * eam_d + Gv[i] * cGm_d + Hv[i] * cHm_d
+                             + a1_d[i, p] * q1m - a1[i] * eam_d
+                             + a2_d[i, p] * q2m + a2[i] * (0.5 * u - u * eam - (dt[i] + iu) * eam_d))
+                    sn[p] = (fp * ea_d + Gv[i] * cG_d + Hv[i] * cH_d
+                             + a1_d[i, p] * q1 - a1[i] * ea_d
+                             + a2_d[i, p] * q2 + a2[i] * (-u * ea - (dt[i] + iu) * ea_d))
+                if cloudy[i]:
+                    n0 = sn[0]; n1 = sn[1]; n2 = sn[2]; m0 = sm[0]; m1 = sm[1]; m2 = sm[2]
+                    for j in range(N):
+                        e0 = E[0, i, j]; e1_ = E[1, i, j]; e2_ = E[2, i, j]
+                        mid = fp_d[j] * eam + Gd[i, j] * cGm + Hd[i, j] * cHm + m0 * e0 + m1 * e1_ + m2 * e2_
+                        new = fp_d[j] * ea + Gd[i, j] * cG + Hd[i, j] * cH + n0 * e0 + n1 * e1_ + n2 * e2_
+                        fp_d[j] = new
+                        Jmid[i, j] += wgt * mid
+                        Jlev[i, j] += wgt * new
+                else:
+                    for j in range(N):
+                        mid = fp_d[j] * eam + Gd[i, j] * cGm + Hd[i, j] * cHm
+                        new = fp_d[j] * ea + Gd[i, j] * cG + Hd[i, j] * cH
+                        fp_d[j] = new
+                        Jmid[i, j] += wgt * mid
+                        Jlev[i, j] += wgt * new
+                for c in range(2):
+                    j = i + c
+                    dnew = sn[0] * Ddt[i, c] + sn[1] * Dw0[i, c] + sn[2] * Dcb[i, c] + sn[3 + c] * dB[j]
+                    dmid = sm[0] * Ddt[i, c] + sm[1] * Dw0[i, c] + sm[2] * Dcb[i, c] + sm[3 + c] * dB[j]
+                    fp_d[j] += dnew
+                    Jmid[i, j] += wgt * dmid
+                    Jlev[i, j] += wgt * dnew
+                fp = new_v
+
+
+@njit(cache=True, parallel=True)
+def _thermal_jacobian_cloud(T, P, wno, dwni, DTAU, W0, COSB, dDTAU, dW0, dCOSB, gauss_wts, ubar1,
+                            ang_w, surf_reflect, nthreads_blocks, cloudy, basis, coef, tau_c, w_c):
+    """
+    _thermal_jacobian_full plus a cloud that depends on every level: layer i's cloud optical
+    depth, albedo and asymmetry move by sum_m basis[i, m, (0, 1, 2), w] * coef[i, m, j] with T_j
+    (cloudy[i] layers only). The cloud is mixed with the gas as optics.compute_opacity mixes it:
+    DTAU = DTAU_gas + tau_c, W0 = (W0_gas DTAU_gas + w_c tau_c) / DTAU, COSB = g_c, so
+    dDTAU = dtau_c, dW0 = (w_c dtau_c + tau_c dw_c - W0 dtau_c) / DTAU, dCOSB = dg_c.
+    DTAU, W0, COSB are the cloudy (mixed) properties; tau_c, w_c (nlay, nwno) the cloud's own.
+    """
+    nlevel = T.shape[0]
+    nlay = nlevel - 1
+    L = 2 * nlay
+    nwno = wno.shape[0]
+    ngauss = gauss_wts.shape[0]
+    M = basis.shape[1]
+    Bv = _blackbody_integrated(T, wno, dwni)
+    dB = dplanck_integrated_dT(T, wno, dwni)
+    nb = nthreads_blocks
+    Jlev_b = np.zeros((nb, nlevel, nlevel))
+    Jmid_b = np.zeros((nb, nlevel, nlevel))
+    Flev_b = np.zeros((nb, nlevel))
+    Fmid_b = np.zeros((nb, nlevel))
+    for b in prange(nb):
+        Rd = np.zeros((L, nlevel)); DS = np.zeros((L, nlevel)); Xd = np.zeros((L, nlevel))
+        Gd = np.zeros((nlay, nlevel)); Hd = np.zeros((nlay, nlevel))
+        Jd = np.zeros((nlay, nlevel)); Kd = np.zeros((nlay, nlevel))
+        EA = np.zeros(nlay); EAM = np.zeros(nlay); fm_d = np.zeros(nlevel); fp_d = np.zeros(nlevel)
+        Ec = np.zeros((3, nlay, nlevel))     # the cloud's own (tau, w, g) tangents at this wavenumber
+        E = np.zeros((3, nlay, nlevel))      # the mixed (DTAU, W0, COSB) tangents at a gauss point
+        for w in range(b, nwno, nb):
+            for i in range(nlay):
+                if cloudy[i]:
+                    for q in range(3):
+                        for j in range(nlevel):
+                            acc = 0.0
+                            for m in range(M):
+                                acc += basis[i, m, q, w] * coef[i, m, j]
+                            Ec[q, i, j] = acc
+            for g in range(ngauss):
+                for i in range(nlay):
+                    if cloudy[i]:
+                        tc = tau_c[i, w]
+                        wd = w_c[i, w] - W0[i, w, g]
+                        inv = 1.0 / DTAU[i, w, g]
+                        for j in range(nlevel):
+                            E[0, i, j] = Ec[0, i, j]
+                            E[1, i, j] = (tc * Ec[1, i, j] + wd * Ec[0, i, j]) * inv
+                            E[2, i, j] = Ec[2, i, j]
+                _jac_cloud_one_wavelength(DTAU[:, w, g].copy(), W0[:, w, g].copy(), COSB[:, w, g].copy(),
+                                          Bv[:, w].copy(), dB[:, w].copy(),
+                                          dDTAU[:, w, g, :].copy(), dW0[:, w, g, :].copy(), dCOSB[:, w, g, :].copy(),
+                                          E, cloudy, P[0], P[1], ubar1, ang_w, surf_reflect,
+                                          Jlev_b[b], Jmid_b[b], gauss_wts[g] * dwni[w], Flev_b[b], Fmid_b[b],
+                                          Rd, DS, Xd, Gd, Hd, Jd, Kd, EA, EAM, fm_d, fp_d)
+    Jlev = np.zeros((nlevel, nlevel))
+    Jmid = np.zeros((nlevel, nlevel))
+    Flev = np.zeros(nlevel)
+    Fmid = np.zeros(nlevel)
+    for b in range(nb):
+        Jlev += Jlev_b[b]
+        Jmid += Jmid_b[b]
+        Flev += Flev_b[b]
+        Fmid += Fmid_b[b]
+    return Jlev, Jmid, Flev, Fmid
+
+
+def thermal_flux_jacobian_cloud(Atmosphere, OpacityWEd, OpacityNoEd, ScatteringPhase, Disco, Opagrid,
+                                dDTAU, dW0, dCOSB, basis, coef, tau_c, w_c, T=None, nblocks=1, return_flux=False):
+    """
+    thermal_flux_jacobian_full with a cloud that depends on the whole profile, in one pass.
+    The opacities are the cloudy (mixed) ones and dDTAU, dW0, dCOSB their local T-derivatives at
+    fixed cloud, as for thermal_flux_jacobian_full. The cloud's own (opd, w0, g0) on the opacity
+    grid are tau_c, w_c (nlayer, nwno; g0 enters only through basis); their derivatives are
+    sum_m basis[i, m, :, w] * coef[i, m, j] with basis (nlayer, M, 3, nwno), coef (nlayer, M, nlevel).
+    """
+    T = np.ascontiguousarray(Atmosphere.t_level if T is None else T, dtype=float)
+    P = np.ascontiguousarray(Atmosphere.p_level, dtype=float)
+    ng, nt = Disco.ng, Disco.nt
+    sym = 1.0 if nt == 1 else 1.0 / (2 * np.pi)
+    ang_w = np.ascontiguousarray(np.outer(np.asarray(Disco.gweight, float), np.asarray(Disco.tweight, float)) * sym)
+    ubar1 = np.ascontiguousarray(np.asarray(Disco.ubar1, float).reshape(ng, nt))
+    sr = float(np.asarray(ScatteringPhase.surf_reflect).ravel()[0])
+    c = np.ascontiguousarray
+    basis, coef = c(basis, dtype=float), c(coef, dtype=float)
+    cloudy = c(np.any(basis != 0, axis=(1, 2, 3)) & np.any(coef != 0, axis=(1, 2)))
+    out = _thermal_jacobian_cloud(T, P, c(Opagrid.wno, dtype=float), c(Opagrid.delta_wno, dtype=float),
+                                  c(OpacityNoEd.DTAU, dtype=float), c(OpacityWEd.W0_no_raman, dtype=float),
+                                  c(OpacityNoEd.COSB, dtype=float), c(dDTAU), c(dW0), c(dCOSB),
+                                  c(Opagrid.gauss_wts, dtype=float), ubar1, ang_w, sr, nblocks,
+                                  cloudy, basis, coef, c(tau_c, dtype=float), c(w_c, dtype=float))
+    return out if return_flux else out[:2]
