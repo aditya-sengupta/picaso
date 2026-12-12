@@ -112,7 +112,7 @@ With rebuilds at 12 ms, **flux evaluations are now the largest single cost**: 30
 
 ## Where time can still be saved, in order of payoff
 
-1. **Cut `get_fluxes`' memory traffic.** It stays single-threaded, because solves run in parallel. Under parallel load it is memory-bound (next section), so fewer temporary arrays help both one solve and many.
+1. **Cut `get_fluxes`' memory traffic.** It stays single-threaded, because solves run in parallel. Done: see "Fused thermal-flux kernel" and "Fused Jacobian kernels" below.
 2. **Fewer residuals.** Most extra residuals are line-search backtracking in the first solve, from a poor start. A better first step would avoid much of it, for example a grey analytic profile used only to seed the solver, or a tangent predictor from a coarser solve. This matters mainly for isothermal starts, which take 3.3–3.7 s longer.
 3. **Fewer or cheaper Jacobians: 32–50% of the time.** There are already only 16–19 per run, one or two per Newton solve. The table perturbations (4 rebuilds) got cheaper with the pandas fix. The kernel is exact and threaded. Reusing a Broyden-updated Jacobian across neighbouring solves on the path, instead of starting each solve with an exact one, could save a few more.
 
@@ -175,8 +175,121 @@ All 40 solves converge to the same RCB layers. Memory is not the limit.
 | 6 | 1.29× | 1.89× | 2.00× |
 | 10 | 1.54× | 2.71× | 3.39× |
 
-Pure arithmetic slows only 1.1× on 4 processes. Beyond 4, the efficiency cores and a lower shared clock slow it to 1.5× on 10. `get_fluxes` and the rebuild already slow 1.5× on 4 processes, so they are limited by shared cache and memory bandwidth, not by cores.
+Pure arithmetic (a latency-bound loop) slows only 1.1× on 4 processes. Beyond 4, the efficiency cores and a lower shared clock slow it to 1.5× on 10. `get_fluxes` and the rebuild already slow 1.5× on 4 processes.
 
-**What to do about it:**
-- Cut the memory traffic of `get_fluxes` and the rebuild. That makes one solve faster and helps scaling.
-- On this machine, 4 workers give most of the throughput: 2.5× at 62% efficiency. 10 workers give only 3×.
+**It is not memory bandwidth.** A second run of this test added a kernel that streams a 200 MB array. It slows 3.1× on 4 processes and 13× on 10, far more than the solver's kernels. The per-process times are also even (1.29–1.31× on 4), so the slowdown isn't some processes landing on efficiency cores. The most likely cause is the shared L2 cache (16 MB for the 4 performance cores): each process streams about 3.4 MB of opacity arrays per flux call. This is inferred, not measured.
+
+On this machine, 4 workers give most of the throughput: 2.3–2.5× at about 60% efficiency. 10 workers give about 3×.
+
+## Fused thermal-flux kernel
+
+`get_fluxes` was profiled stage by stage (`scripts/free_rcb/profile_get_fluxes.py`; 1000 K model; 196 wavenumbers, 8 gauss points, 5 angles). One `get_fluxes` takes 37 ms, which is 8 calls to `get_thermal_1d` at 4.9 ms each. Inside one call:
+
+| stage | time | share |
+|---|---|---|
+| Planck function (`blackbody_integrated`), recomputed for each gauss point | 0.13 ms | 4% |
+| two-stream coefficients and exponentials | 0.18 ms | 5% |
+| `setup_tri_diag` | 0.27 ms | 8% |
+| 196 tridiagonal solves | 0.39 ms | 11% |
+| **source-function loop over angles** | **2.56 ms** | **73%** |
+
+The stage sum is 3.5 ms. The remaining 1.3 ms comes from `[:, :, ig]` strided slices and from allocation.
+
+**Why the angle loop costs so much.** It runs vectorized row expressions over 196 wavenumbers for each angle and layer. Each expression allocates about 10 temporary arrays, which comes to about 150,000 small allocations per `get_fluxes`. It also recomputes the same exponentials for every angle, and it stores four (angles × nlevel × nwno) arrays that are then summed into the net flux. The solver only needs that net flux.
+
+**`flux_jacobian.thermal_net_fluxes`** is a fused kernel for the solver. It does one scalar pass over (wavenumber, gauss point):
+- the Planck function is computed once;
+- per-layer coefficients and the `exp(λΔτ)` terms are computed once and shared by every angle and both sweeps;
+- `exp(−Δτ/μ)` is computed once per angle and shared by both sweeps;
+- the recursion accumulates straight into the net fluxes, so nothing of size (angles × nlevel × nwno) is stored.
+
+It replaces `get_fluxes` in `FluxResidual.net_fluxes`, except with patchy clouds and for the one visible-light call. PICASO's `get_fluxes` is unchanged.
+
+| | `get_fluxes` | fused kernel |
+|---|---|---|
+| one call, 1 process | 37 ms | **11.7 ms** (3.2×) |
+| slowdown on 4 / 10 processes | 1.39–1.56× / 2.6–2.7× | 1.29–1.31× / 2.4–2.5× |
+| agreement with `get_fluxes` | – | 1e-14 relative (summation order) |
+
+Two cheaper variants were tried and rejected:
+- squaring `exp(λΔτ/2)` to get `exp(λΔτ)` gives errors up to 5e-9 near the exponent cap of 35, through the ill-conditioned tridiagonal system;
+- squaring the half-layer angle exponentials gives errors up to 3e-12 and saves only 1.7 ms per call.
+
+**Effect on full solves** (single-threaded, same RCB layers and |G| as before):
+
+| model | stored guess: before / after | isothermal Teff: before / after |
+|---|---|---|
+| 700 K | 7.1 / 6.3 s | 9.7 / 7.4 s |
+| 1000 K | 8.2 / 6.6 s | 10.4 / 7.9 s |
+| 1500 K | 6.4 / 5.7 s | 9.7 / 7.6 s |
+| 2000 K | 6.4 / 5.9 s | 10.0 / 7.9 s |
+
+| 10 solves (`parallel_solves.py`) | before | after |
+|---|---|---|
+| 1 worker | 85.9 s | 73.9 s |
+| 4 workers | 34.9 s | 32.6 s |
+| 10 workers | 28.6 s | 23.0 s |
+
+**What dominates now: the full Jacobian.** On one thread its kernel takes 234 ms, plus 47 ms of table perturbations. With about 16 Jacobians per solve, that is roughly 4.5 s of the 6.6 s at 1000 K. `thermal_flux_jacobian_full` uses the same row-vectorized style as `get_thermal_1d`, so it was fused next (below).
+
+## Fused Jacobian kernels
+
+Both exact Jacobian kernels in `flux_jacobian.py` were rewritten in the same style as `thermal_net_fluxes`:
+- scratch arrays are allocated once per wavenumber block, not per (wavenumber, gauss point);
+- the angle exponentials are computed once per angle and shared by both sweeps;
+- the column loops have no branches, with the layer-local source terms added after each loop;
+- in the full kernel, the tangents of the banded tridiagonal system are banded too (`lo(r) = max(r−1, 0)//2`), so the backward sweep skips the zero part.
+
+| kernel (1000 K, one thread) | before | after | agreement with old kernel |
+|---|---|---|---|
+| full Jacobian (`_thermal_jacobian_full`, new solver) | 240 ms | **172 ms** | ≤ 1.1e-13 relative |
+| frozen-opacity Jacobian (`_thermal_jacobian`, PICASO analytic) | 178 ms | **112–131 ms** | ~1e-14 |
+
+Checked on 400, 1000 and 2000 K, at the stored T and at isothermal starts. Batching the angles in the full kernel was slower (195 ms) and was dropped.
+
+PICASO can use the fused thermal-flux kernel too: `climate.FLUX_METHOD = 'fused'` (default `'picaso'`) makes `t_start` call `climate.get_fluxes_fused` at its three non-patchy `get_fluxes` sites. That function returns the same tuple as `get_fluxes`, with the visible part from `get_fluxes` and the thermal part from `thermal_net_fluxes`. It fills only the arrays `t_start` reads: the net fluxes, and the upward flux at the top level. It agrees with `get_fluxes` to ≤ 1.9e-14 on the net fluxes.
+
+## numba recompiled `t_start` on every `climate()` call (fixed)
+
+`justdoit.climate()` created the `Opagrid` and `AdiabatBundle` namedtuple classes inside the function. `climate.py` bound the `Conv` class as `convergence_criteriaT`, which is not its typename. Numba keys compiled code on the namedtuple class, so:
+- each `climate()` call produced a new class and a fresh compile of `t_start`, 45–60 s;
+- the on-disk cache could never restore those classes by name, so it never hit either. `picaso/__pycache__` had collected 546 `t_start` entries, 3.5 GB of numba files in all.
+
+The fix ports the runtime patch from `scripts/unified.py` (7db8bd57, later removed) into the source:
+- `Conv`, `Opagrid` and `AdiabatBundle` are defined once, at module level in `climate.py`, under their typenames;
+- they are built through `convergence_criteriaT`, `make_opagrid` and `make_adiabat_bundle`, which also fix the field types;
+- `justdoit`, `find_strat`, `justplotit`, `rcb_nlp` and the free_rcb scripts use them.
+
+Result on PICASO analytic at 1000 K:
+- the first solve in a process with an empty cache takes 78 s;
+- the next solve in the same process takes 5.1 s;
+- the first solve in a new process takes 5.2 s, loaded from the disk cache;
+- T is identical.
+
+**Clearing the cache.** Numba checks only the source file of the cached function itself, and compiled callees are stored inside the caller's entry. A change to `flux_jacobian.py`, `fluxes.py` or `grad.py` therefore does not invalidate `climate.t_start`. The first cache hit after the fix segfaulted on such stale entries. After editing a callee, delete `picaso/__pycache__/*.nbi` and `*.nbc`.
+
+## Full solves: old kernels vs fused kernels
+
+`benchmark_rce.py` on the five stored models, single process, one numba thread per kernel call, with the namedtuple fix applied to both trees. Each method runs once untimed first, so no timing includes compilation.
+- "old": commit 6eaf93f2, with `get_fluxes` and the old Jacobian kernels.
+- "fused": the fused flux kernel, plus `--fused` for PICASO, plus the fused Jacobian kernels.
+
+| model | PICASO fd: old / fused | PICASO analytic: old / fused | new solver: old / fused |
+|---|---|---|---|
+| 400 K, g 1000 | 157.7 / 51.1 s | 15.7 / 10.3 s | 7.9 / 5.4 s |
+| 700 K, g 316 | 506.7 / 165.4 s | 35.4 / 24.0 s | 6.8 / 4.7 s |
+| 1000 K, g 1000 | 83.1 / 27.9 s | 7.6 / 5.1 s | 7.9 / 5.3 s |
+| 1500 K, g 100 | 216.6 / 70.4 s | 22.8 / 15.2 s | 6.5 / 4.5 s |
+| 2000 K, g 100 | 195.3 / 62.4 s | 18.2 / 12.1 s | 6.5 / 4.7 s |
+| speedup from fusion | 3.0–3.1× | 1.5× | 1.4–1.5× |
+
+Checks:
+- Every run converged.
+- Old and fused give the same RCB level in every case: PICASO 65 / 60 / 77 / 63 / 55; new solver 51 / 62 / 77 / 62 / 55.
+- PICASO's flux residuals and |dT/T| vs the stored run agree to the digits printed.
+- The new solver's T is unchanged to the digits printed.
+
+PICASO's finite-difference Jacobian is one `get_fluxes` per level, so it gains the full 3.2× of the flux kernel. With fused kernels, PICASO analytic is as fast as the new solver at 1000 K, and 2–5× slower on the other models.
+
+Earlier PICASO timings in these notes and in `nlp_rcb_progress.md` (142–565 s fd, 65–100 s analytic) include 45–60 s of `t_start` compilation per solve.
+

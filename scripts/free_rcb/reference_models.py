@@ -17,6 +17,7 @@ import h5py
 import numpy as np
 import picaso.justdoit as jdi
 from picaso.rcb_nlp import FluxResidual, AdiabatBilinear
+from picaso.climate import make_adiabat_bundle
 
 PICASO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 RESTART = os.path.join(PICASO_ROOT, 'data', 'unified_restart')
@@ -27,7 +28,7 @@ opacity_ck = jdi.opannection(ck_db=ck_db, method='preweighted')
 
 _cp = json.load(open(os.path.join(os.environ['picaso_refdata'], 'climate_INPUTS',
                                   'specific_heat_p_adiabat_grad.json')))
-AdiabatBundle = namedtuple('AdiabatBundle', ['t_table', 'p_table', 'grad', 'cp'])(
+AdiabatBundle = make_adiabat_bundle(
     np.array(_cp['temperature']), np.array(_cp['pressure']),
     np.array(_cp['adiabat_grad']), np.array(_cp['specific_heat']))
 adiabat = AdiabatBilinear.from_bundle(AdiabatBundle)   # exactly PICASO's did_grad_cp

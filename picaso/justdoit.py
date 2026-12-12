@@ -1,7 +1,7 @@
 from .atmsetup import ATMSETUP
 from .fluxes import get_reflected_1d, get_reflected_3d , get_thermal_1d, get_thermal_3d, get_reflected_SH, get_thermal_SH,get_transit_1d, tidal_flux
 
-from .climate import  namedtuple,run_chemeq_climate_workflow,run_diseq_climate_workflow
+from .climate import  namedtuple,run_chemeq_climate_workflow,run_diseq_climate_workflow, make_opagrid, make_adiabat_bundle
 
 
 from .wavelength import get_cld_input_grid
@@ -5151,8 +5151,7 @@ class inputs():
         else:
             tmax = max_temp*(1+extension)"""
 
-        Opagrid = namedtuple('Opagrid',['nwno','delta_wno','wno','ngauss','gauss_wts','tmin','tmax'])
-        Opagrid = Opagrid(nwno, delta_wno, wno, opacityclass.ngauss,opacityclass.gauss_wts,tmin,tmax)
+        Opagrid = make_opagrid(nwno, delta_wno, wno, opacityclass.ngauss,opacityclass.gauss_wts,tmin,tmax)
 
         nofczns = self.inputs['climate']['nofczns']
         nstr= self.inputs['climate']['nstr']
@@ -5194,8 +5193,7 @@ class inputs():
         grad = self.inputs['climate']['grad']
         cp = self.inputs['climate']['cp']
         moist = self.inputs['climate']['moistgrad']
-        AdiabatBundle = namedtuple('AdiabatBundle', ['t_table', 'p_table', 'grad','cp'])
-        AdiabatBundle = AdiabatBundle(t_table,p_table,grad,cp)
+        AdiabatBundle = make_adiabat_bundle(t_table,p_table,grad,cp)
 
         # energy injection info
         try:

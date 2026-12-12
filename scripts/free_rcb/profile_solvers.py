@@ -160,7 +160,7 @@ prof.enable()
 res = solve_rce(make_bundle(tint, grav, P, Tg, n0), opacity_ck, Tg, SHALLOW_START, adiabat, verbose=False)
 prof.disable()
 wall_n = time.perf_counter() - t0
-gf, ngf = cum(prof, '_get_fluxes')                       # FluxResidual -> compiled get_fluxes
+gf, ngf = cum(prof, '_thermal_fluxes')                   # FluxResidual -> fused flux kernel
 jf, njf = cum(prof, 'thermal_flux_jacobian')            # -> compiled frozen-opacity kernel
 jfull, njfull = cum(prof, 'thermal_flux_jacobian_full')  # -> compiled full kernel
 od, nod = cum(prof, 'optical_derivatives')
@@ -172,7 +172,7 @@ compop, ncompop = cum(prof, 'compute_opacity')
 addpt, naddpt = cum(prof, 'add_pt')
 print(f'\nnew solver: RCB layer {res["rcb_layer"]}, {res["newton_its"]} Newton its, {res["jacobians"]} Jacobians, '
       f'{res["chemistry_rebuilds"]} chemistry rebuilds')
-rows = [('flux evaluations (get_fluxes)', gf, ngf),
+rows = [('flux evaluations (fused kernel)', gf, ngf),
         ('frozen-opacity Jacobian kernel', jf, njf),
         ('full Jacobian kernel (opacity terms)', jfull, njfull),
         ('chemistry (premix_atmosphere)', chem, nchem),

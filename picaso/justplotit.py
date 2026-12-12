@@ -2175,8 +2175,8 @@ def pt_adiabat(clima_out, input_class, opacityclass, plot=True):
     grad = input_class.inputs['climate']['grad']
     cp = input_class.inputs['climate']['cp']
     moist = input_class.inputs['climate']['moistgrad']
-    AdiabatBundle = namedtuple('AdiabatBundle', ['t_table', 'p_table', 'grad','cp'])
-    AdiabatBundle = AdiabatBundle(t_table,p_table,grad,cp)
+    from .climate import make_adiabat_bundle
+    AdiabatBundle = make_adiabat_bundle(t_table,p_table,grad,cp)
 
     Atmosphere = calculate_atm(input_class,opacityclass,only_atmosphere=True)
 

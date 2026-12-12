@@ -234,6 +234,7 @@ This is the standard statement of RCE: in each layer, either the convective flux
 
 - An earlier run of the same benchmark was slowed by other load on the machine: 175.6 s for PICASO and 20.1 s for the new solver at 1000 K. Its speedups were similar, 7.6–24.8×.
 - PICASO's own times also vary from session to session: its 1000 K run took 86 s in the first benchmark. Compare speedups within one run, not times across runs.
+- **These PICASO times include 45–60 s of numba compilation per solve.** `climate()` created its namedtuple classes inside the function, so `t_start` recompiled on every call. This is now fixed. For timings without compilation, and with the fused kernels, see `nlp_rcb_runtime.md`, "Full solves: old kernels vs fused kernels". There PICASO fd takes 83–507 s with the old kernels and 28–165 s fused, against 4.5–5.4 s for the new solver.
 - Figure: `scripts/free_rcb/plot_rce_comparison.py` writes `figures/rce_comparison.png` (temperature structure, RCBs and convective zones of both methods).
 
 **Temperature cap and cold starts** (`scripts/free_rcb/check_cold_start.py`)

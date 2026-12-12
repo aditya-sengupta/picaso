@@ -11,14 +11,14 @@ import picaso.justplotit as jpi
 import astropy.units as u
 from collections import namedtuple
 from picaso.grad import did_grad_cp
+from picaso.climate import make_adiabat_bundle
 import json
 
 # ── Adiabatic gradient tables (loaded once) ───────────────────────────────────
 __refdata__ = os.environ['picaso_refdata']
 cp_grad = json.load(open(os.path.join(__refdata__, 'climate_INPUTS',
                                       'specific_heat_p_adiabat_grad.json')))
-AdiabatBundle = namedtuple('AdiabatBundle', ['t_table', 'p_table', 'grad', 'cp'])
-AdiabatBundle = AdiabatBundle(
+AdiabatBundle = make_adiabat_bundle(
     np.array(cp_grad['temperature']),
     np.array(cp_grad['pressure']),
     np.array(cp_grad['adiabat_grad']),

@@ -11,6 +11,7 @@ import matplotlib.pyplot as plt
 import warnings
 warnings.filterwarnings('ignore')
 from picaso.grad import did_grad_cp
+from picaso.climate import make_adiabat_bundle
 from collections import namedtuple
 import json
 
@@ -19,8 +20,7 @@ picaso_path = os.path.dirname(os.path.dirname(__refdata__))
 
 cp_grad = json.load(open(os.path.join(__refdata__,'climate_INPUTS','specific_heat_p_adiabat_grad.json')))
 
-AdiabatBundle = namedtuple('AdiabatBundle', ['t_table', 'p_table', 'grad','cp'])
-AdiabatBundle = AdiabatBundle(
+AdiabatBundle = make_adiabat_bundle(
     np.array(cp_grad['temperature']),
     np.array(cp_grad['pressure']),
     np.array(cp_grad['adiabat_grad']),

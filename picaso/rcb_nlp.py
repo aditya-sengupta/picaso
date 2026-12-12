@@ -15,10 +15,9 @@ from collections import namedtuple
 
 import numpy as np
 
-from .climate import calculate_atm, get_fluxes, replace_temp
+from .climate import calculate_atm, get_fluxes, replace_temp, make_opagrid as _make_opagrid
 from .fluxes import tidal_flux
 
-OpagridT = namedtuple('Opagrid', ['nwno', 'delta_wno', 'wno', 'ngauss', 'gauss_wts', 'tmin', 'tmax'])
 InjectionBundleT = namedtuple('InjectionBundle', ['inject_energy', 'inject_beam', 'wave_in', 'pm', 'hratio', 'beam_profile'])
 
 T_MAX = 5199.9        # upper temperature limit on solver iterates (K), as in main PICASO
@@ -34,7 +33,7 @@ BRACKET_HALVINGS = 3
 def make_opagrid(opacityclass, teff):
     """Same Opagrid construction as `inputs.climate` in justdoit.py."""
     tmin = min(opacityclass.temps) * (1 - 0.3) if teff > 300 else 10
-    return OpagridT(opacityclass.nwno, opacityclass.delta_wno, opacityclass.wno,
+    return _make_opagrid(opacityclass.nwno, opacityclass.delta_wno, opacityclass.wno,
                     opacityclass.ngauss, opacityclass.gauss_wts, tmin, 10_000)
 
 
@@ -73,6 +72,7 @@ class FluxResidual:
         self.compute_reflected = rfacv != 0
         self._vis = None                      # cached visible fluxes (levels, layers)
         self._cache_key = self._cache_val = None
+        self._flux_args = None                # fused-kernel inputs, built on first use
 
     @classmethod
     def from_bundle(cls, bundle, opacityclass, temperature=None, verbose=False):
@@ -105,14 +105,34 @@ class FluxResidual:
         return get_fluxes(Atm, self.OpacityWEd, self.OpacityNoEd, self.ScatteringPhase, self.Disco,
                           self.Opagrid, self.F0PI, reflected, True, **holes)
 
+    def _thermal_fluxes(self, T):
+        """Net thermal fluxes (levels, midpoints) from the fused kernel; same as get_fluxes' to ~1e-14."""
+        if self._flux_args is None:
+            from .flux_jacobian import thermal_net_fluxes
+            A, O, D, G = self.Atmosphere, self.OpacityNoEd, self.Disco, self.Opagrid
+            c = lambda a: np.ascontiguousarray(a, dtype=float)
+            sr = np.broadcast_to(np.asarray(self.ScatteringPhase.surf_reflect, dtype=float), (G.nwno,))
+            self._flux_args = (thermal_net_fluxes, (c(A.p_level), c(G.wno), c(G.delta_wno), c(O.DTAU),
+                               c(self.OpacityWEd.W0_no_raman), c(O.COSB), c(G.gauss_wts), c(D.ubar1),
+                               c(D.gweight), c(D.tweight), c(sr)))
+        f, args = self._flux_args
+        return f(np.ascontiguousarray(T, dtype=float), *args)[:2]
+
     def net_fluxes(self, T):
         """Unnormalized (flux_net at levels, flux_net at layer midpoints), in erg/cm^2/s."""
-        out = self._get_fluxes(np.asarray(T, dtype=float), self.compute_reflected and self._vis is None)
-        if self._vis is None:
-            self._vis = (out[1][0, 0, :].copy(), out[0][0, 0, :].copy())
+        T = np.asarray(T, dtype=float)
+        if self.do_holes or (self.compute_reflected and self._vis is None):
+            out = self._get_fluxes(T, self.compute_reflected and self._vis is None)
+            if self._vis is None:
+                self._vis = (out[1][0, 0, :].copy(), out[0][0, 0, :].copy())
+            Flev, Fmid = out[5], out[4]
+        else:
+            Flev, Fmid = self._thermal_fluxes(T)
+            if self._vis is None:
+                self._vis = (np.zeros(self.nlevel),) * 2
         fv, fvl = self._vis
-        flux_net = self.rfaci * out[5] + self.rfacv * fv + self.tidal
-        flux_net_midpt = self.rfaci * out[4] + self.rfacv * fvl + self.tidal
+        flux_net = self.rfaci * Flev + self.rfacv * fv + self.tidal
+        flux_net_midpt = self.rfaci * Fmid + self.rfacv * fvl + self.tidal
         return flux_net, flux_net_midpt[:-1]     # layer arrays have length nlevel; the last is unused
 
     def _seed(self, T, Flev, Fmid):

@@ -10,7 +10,7 @@ from .fluxes import get_reflected_1d,get_thermal_1d
 #from .fluxes import get_thermal_1d_newclima, get_thermal_1d_gfluxi,get_reflected_1d_gfluxv #deprecated
 from .atmsetup import ATMSETUP
 from .optics import compute_opacity
-from .flux_jacobian import jacobian_context, jacobian_from_context
+from .flux_jacobian import jacobian_context, jacobian_from_context, thermal_net_fluxes
 
 # How t_start builds its Newton-Raphson Jacobian A_ij.
 #   'fd'       : (default) one get_fluxes call per perturbed radiative level.
@@ -23,6 +23,9 @@ from .flux_jacobian import jacobian_context, jacobian_from_context
 # module globals that change at run time.
 JACOBIAN_METHOD = 'fd'
 JACOBIAN_NBLOCKS = 1  # >1: wavenumber blocks in parallel numba threads (analytic only)
+# 'picaso': t_start gets fluxes from get_fluxes. 'fused': from get_fluxes_fused (flux_jacobian's
+# fused thermal kernel; ~3x faster, same net fluxes to ~1e-14). Read by `profile`, like the above.
+FLUX_METHOD = 'picaso'
 from .disco import compress_thermal
 from .deq_chem import get_quench_levels
 from .clouds import update_clouds
@@ -33,7 +36,32 @@ import os
 from collections import namedtuple
 
 
-convergence_criteriaT = namedtuple('Conv',['it_max','itmx','conv','convt','x_max_mult'])
+# Records that enter numba-compiled code (t_start, get_fluxes, ...). Numba keys a compiled
+# specialization on the namedtuple *class*, and its on-disk cache can restore only a class it can
+# import by name. A class made by a namedtuple() call inside a function is a new class every call
+# (one recompile of t_start per climate() call, ~50 s), and one bound under a different name than
+# its typename cannot be found from a fresh process (no cache hits). So each is defined once,
+# here, under its own typename, and built through a constructor that also fixes the field types.
+Conv = namedtuple('Conv', ['it_max', 'itmx', 'conv', 'convt', 'x_max_mult'])
+Opagrid = namedtuple('Opagrid', ['nwno', 'delta_wno', 'wno', 'ngauss', 'gauss_wts', 'tmin', 'tmax'])
+AdiabatBundle = namedtuple('AdiabatBundle', ['t_table', 'p_table', 'grad', 'cp'])
+
+
+def convergence_criteriaT(it_max, itmx, conv, convt, x_max_mult):
+    """Conv record with fixed field types (int, int, float, float, float)."""
+    return Conv(int(it_max), int(itmx), float(conv), float(convt), float(x_max_mult))
+
+
+def make_opagrid(nwno, delta_wno, wno, ngauss, gauss_wts, tmin, tmax):
+    """Opagrid record with fixed field types."""
+    f = lambda a: np.ascontiguousarray(a, dtype=float)
+    return Opagrid(int(nwno), f(delta_wno), f(wno), int(ngauss), f(gauss_wts), float(tmin), float(tmax))
+
+
+def make_adiabat_bundle(t_table, p_table, grad, cp):
+    """AdiabatBundle record with C-contiguous float arrays."""
+    f = lambda a: np.ascontiguousarray(a, dtype=float)
+    return AdiabatBundle(f(t_table), f(p_table), f(grad), f(cp))
 
 def update_quench_levels(bundle, Atmosphere, kz, grav,verbose=False): 
     """
@@ -820,7 +848,7 @@ def t_start(nofczns,nstr,convergence_criteria,#
             fhole=None, hole_OpacityWEd=None,hole_OpacityNoEd=None, 
             verbose=1, do_holes=None, 
             moist = False, egp_stepmax = False,
-            jacobian_context=None, jacobian_nblocks=1):
+            jacobian_context=None, jacobian_nblocks=1, fused_flux=False):
     """
     Module to iterate on the level TP profile to make the Net Flux as close to 0.
     Opacities/chemistry are not updated while iterating in this module.
@@ -948,8 +976,11 @@ def t_start(nofczns,nstr,convergence_criteria,#
                     do_holes=do_holes,fhole=fhole, hole_OpacityWEd=hole_OpacityWEd,hole_OpacityNoEd=hole_OpacityNoEd)
 
     else:                
-        flux_net_v_layer_full, flux_net_v_full, flux_plus_v_full, flux_minus_v_full , flux_net_ir_layer_full, flux_net_ir_full, flux_plus_ir_full, flux_minus_ir_full = get_fluxes(Atmosphere, OpacityWEd, OpacityNoEd,ScatteringPhase,
-                    Disco,Opagrid, F0PI, compute_reflected, compute_thermal)
+        if fused_flux:
+            flux_net_v_layer_full, flux_net_v_full, flux_plus_v_full, flux_minus_v_full , flux_net_ir_layer_full, flux_net_ir_full, flux_plus_ir_full, flux_minus_ir_full = get_fluxes_fused(Atmosphere, OpacityWEd, OpacityNoEd,ScatteringPhase, Disco,Opagrid, F0PI, compute_reflected, compute_thermal)
+        else:
+            flux_net_v_layer_full, flux_net_v_full, flux_plus_v_full, flux_minus_v_full , flux_net_ir_layer_full, flux_net_ir_full, flux_plus_ir_full, flux_minus_ir_full = get_fluxes(Atmosphere, OpacityWEd, OpacityNoEd,ScatteringPhase,
+                        Disco,Opagrid, F0PI, compute_reflected, compute_thermal)
  
     # extract visible fluxes
     flux_net_v_layer = flux_net_v_layer_full[0,0,:]  #fmnetv
@@ -1196,8 +1227,11 @@ def t_start(nofczns,nstr,convergence_criteria,#
                                     do_holes=do_holes,fhole=fhole, hole_OpacityWEd=hole_OpacityWEd,hole_OpacityNoEd=hole_OpacityNoEd)
 
                     else:                
-                        flux_net_v_layer_full, flux_net_v_full, flux_plus_v_full, flux_minus_v_full , flux_net_ir_layer_full, flux_net_ir_full, flux_plus_ir_full, flux_minus_ir_full = get_fluxes(Atmosphere, OpacityWEd, OpacityNoEd,ScatteringPhase,
-                                    Disco,Opagrid, F0PI, compute_reflected, compute_thermal)
+                        if fused_flux:
+                            flux_net_v_layer_full, flux_net_v_full, flux_plus_v_full, flux_minus_v_full , flux_net_ir_layer_full, flux_net_ir_full, flux_plus_ir_full, flux_minus_ir_full = get_fluxes_fused(Atmosphere, OpacityWEd, OpacityNoEd,ScatteringPhase, Disco,Opagrid, F0PI, compute_reflected, compute_thermal)
+                        else:
+                            flux_net_v_layer_full, flux_net_v_full, flux_plus_v_full, flux_minus_v_full , flux_net_ir_layer_full, flux_net_ir_full, flux_plus_ir_full, flux_minus_ir_full = get_fluxes(Atmosphere, OpacityWEd, OpacityNoEd,ScatteringPhase,
+                                        Disco,Opagrid, F0PI, compute_reflected, compute_thermal)
                  
 
                     # extract ir fluxes
@@ -1431,8 +1465,11 @@ def t_start(nofczns,nstr,convergence_criteria,#
                             do_holes=do_holes,fhole=fhole, hole_OpacityWEd=hole_OpacityWEd,hole_OpacityNoEd=hole_OpacityNoEd)
 
             else:                
-                flux_net_v_layer_full, flux_net_v_full, flux_plus_v_full, flux_minus_v_full , flux_net_ir_layer_full, flux_net_ir_full, flux_plus_ir_full, flux_minus_ir_full = get_fluxes(Atmosphere, OpacityWEd, OpacityNoEd,ScatteringPhase,
-                            Disco,Opagrid, F0PI,reflected = False, thermal=compute_thermal)
+                if fused_flux:
+                    flux_net_v_layer_full, flux_net_v_full, flux_plus_v_full, flux_minus_v_full , flux_net_ir_layer_full, flux_net_ir_full, flux_plus_ir_full, flux_minus_ir_full = get_fluxes_fused(Atmosphere, OpacityWEd, OpacityNoEd,ScatteringPhase, Disco,Opagrid, F0PI,False, compute_thermal)
+                else:
+                    flux_net_v_layer_full, flux_net_v_full, flux_plus_v_full, flux_minus_v_full , flux_net_ir_layer_full, flux_net_ir_full, flux_plus_ir_full, flux_minus_ir_full = get_fluxes(Atmosphere, OpacityWEd, OpacityNoEd,ScatteringPhase,
+                                Disco,Opagrid, F0PI,reflected = False, thermal=compute_thermal)
          
            
 
@@ -1973,6 +2010,38 @@ def get_fluxes(Atmosphere, OpacityWEd, OpacityNoEd,ScatteringPhase,
     return flux_net_v_layer, flux_net_v, flux_plus_v, flux_minus_v , flux_net_ir_layer, flux_net_ir, flux_plus_ir, flux_minus_ir
 
 
+
+@jit(nopython=True, cache=True)
+def get_fluxes_fused(Atmosphere, OpacityWEd, OpacityNoEd, ScatteringPhase, Disco, Opagrid, F0PI, reflected, thermal):
+    """
+    get_fluxes for t_start without patchy clouds, with the thermal part from
+    flux_jacobian.thermal_net_fluxes. Returns the same 8 arrays. The visible ones come from
+    get_fluxes (only when reflected). Of the thermal ones, flux_net_ir_layer, flux_net_ir and row 0
+    of flux_plus_ir (the upward spectrum at the top, which t_start returns) are filled; t_start
+    uses nothing else. The rest of flux_plus_ir and flux_minus_ir are zero.
+    """
+    nlevel, nwno = Atmosphere.nlevel, Opagrid.nwno
+    ng, nt = Disco.ng, Disco.nt
+    if reflected:
+        flux_net_v_layer, flux_net_v, flux_plus_v, flux_minus_v, _, _, _, _ = get_fluxes(
+            Atmosphere, OpacityWEd, OpacityNoEd, ScatteringPhase, Disco, Opagrid, F0PI, True, False)
+    else:
+        flux_net_v_layer = np.zeros((ng, nt, nlevel)); flux_net_v = np.zeros((ng, nt, nlevel))
+        flux_plus_v = np.zeros((ng, nt, nlevel, nwno)); flux_minus_v = np.zeros((ng, nt, nlevel, nwno))
+    flux_plus_ir = np.zeros((nlevel, nwno)); flux_minus_ir = np.zeros((nlevel, nwno))
+    if thermal:
+        sr = np.zeros(nwno) + ScatteringPhase.surf_reflect
+        flux_net_ir, flux_net_ir_layer, ftop = thermal_net_fluxes(
+            Atmosphere.t_level, Atmosphere.p_level, Opagrid.wno, Opagrid.delta_wno, OpacityNoEd.DTAU,
+            OpacityWEd.W0_no_raman, OpacityNoEd.COSB, Opagrid.gauss_wts, Disco.ubar1, Disco.gweight,
+            Disco.tweight, sr)
+        flux_plus_ir[0, :] = ftop
+    else:
+        flux_net_ir = np.zeros(nlevel); flux_net_ir_layer = np.zeros(nlevel)
+    return (flux_net_v_layer, flux_net_v, flux_plus_v, flux_minus_v, flux_net_ir_layer, flux_net_ir,
+            flux_plus_ir, flux_minus_ir)
+
+
 @jit(nopython=True)
 def replace_temp(tuple_old, NEW_TEMP): 
     return Atmosphere_Tuple(tuple_old.dtdp,tuple_old.mmw_layer,
@@ -2236,7 +2305,6 @@ def find_strat(bundle, nofczns,nstr,
     #    cld_species= []
 
     # new conditions for this routine
-    convergence_criteriaT = namedtuple('Conv',['it_max','itmx','conv','convt','x_max_mult'])
 
     #itmx_strat = 5 #itmx  # outer loop counter
     #it_max_strat = 8 # its # inner loop counter # original code is 8
@@ -2676,7 +2744,7 @@ def profile(bundle, nofczns, nstr, temp, pressure,
                 save_profile, all_profiles, 
                 verbose=verbose, moist = moist, egp_stepmax = egp_stepmax, 
                 do_holes=do_holes, fhole=fhole, hole_OpacityWEd=OpacityWEd_clear,hole_OpacityNoEd=OpacityNoEd_clear,
-                jacobian_context=jac_ctx, jacobian_nblocks=JACOBIAN_NBLOCKS)
+                jacobian_context=jac_ctx, jacobian_nblocks=JACOBIAN_NBLOCKS, fused_flux=FLUX_METHOD == 'fused')
         else:
             temp, dtdp, all_profiles,  flux_net_ir_layer,flux_net_v_layer, flux_plus_ir_attop = t_start(
                     nofczns,nstr,convergence_criteria, rfaci, rfacv, tidal,
@@ -2684,7 +2752,7 @@ def profile(bundle, nofczns, nstr, temp, pressure,
                     F0PI,
                     save_profile, all_profiles, 
                     verbose=verbose, moist = moist, egp_stepmax = egp_stepmax,
-                    jacobian_context=jac_ctx, jacobian_nblocks=JACOBIAN_NBLOCKS)
+                    jacobian_context=jac_ctx, jacobian_nblocks=JACOBIAN_NBLOCKS, fused_flux=FLUX_METHOD == 'fused')
         
         ### 1) ALWAYS UPDATE PT, CHEM, OPACITIES
         bundle.add_pt( temp, pressure)

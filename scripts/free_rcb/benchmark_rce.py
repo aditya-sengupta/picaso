@@ -15,7 +15,9 @@ Common checks on every final T, with chemistry and opacities recomputed at that 
   convective layer, max(nabla - grad_ad) over the radiative layers (grad_ad as PICASO builds
   convective layers: did_grad_cp at the upper level), and differences from the stored solution.
 
-usage: python benchmark_rce.py [--models 1000,1000 ...] [--skip picaso_exact]
+--fused runs PICASO's t_start with the fused thermal-flux kernel (climate.FLUX_METHOD = 'fused').
+
+usage: python benchmark_rce.py [--models 1000,1000 ...] [--skip picaso_exact] [--fused]
 """
 import argparse
 import json
@@ -76,7 +78,10 @@ def main():
     ap.add_argument('--models', nargs='+', default=DEFAULT_MODELS)
     ap.add_argument('--skip', nargs='*', default=[])
     ap.add_argument('--out', default=None, help='write results as JSON here')
+    ap.add_argument('--fused', action='store_true', help="PICASO uses the fused flux kernel")
     args = ap.parse_args()
+    if args.fused:
+        climate.FLUX_METHOD = 'fused'
 
     # compile numba kernels once (get_fluxes is not cached; exact Jacobians) so no timing pays it
     from picaso.rcb_nlp import CoupledFluxResidual
@@ -85,6 +90,11 @@ def main():
     cr(Tg)
     cr.jacobian(Tg, method='full')
     cr.jacobian(Tg, method='analytic')
+    # climate.t_start misses numba's on-disk cache in every new process (~50 s compile per
+    # signature), so run one untimed PICASO solve per Jacobian method first
+    for name, jac in [('picaso', 'fd'), ('picaso_exact', 'analytic')]:
+        if name not in args.skip:
+            run_picaso(1000, 1000, jac)
 
     results = {}
     for m in args.models:
