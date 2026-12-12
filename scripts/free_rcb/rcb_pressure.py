@@ -118,7 +118,7 @@ def main():
         P, Tp, cvz, _ = load_restart(tint, grav)
         n_star = int(cvz[1])
         fr = build(tint, grav, P, Tp, n_star)
-        sysm = RCBPressureSystem(fr, adiabat, at='top')
+        sysm = RCBPressureSystem(fr, adiabat)
         print(f'\n=== {tint} K, g={grav} m/s^2: PICASO RCB at level {n_star} (P = {P[n_star]:.3g} bar)')
 
         _roots.clear()

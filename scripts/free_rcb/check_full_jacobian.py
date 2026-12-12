@@ -24,6 +24,11 @@ def colmax(A):
     return np.max(np.abs(A), axis=0)
 
 
+def props(fr):
+    """The optical properties the full Jacobian differentiates: DTAU, W0_no_raman, COSB."""
+    return [np.array(a, dtype=float) for a in (fr.OpacityNoEd.DTAU, fr.OpacityWEd.W0_no_raman, fr.OpacityNoEd.COSB)]
+
+
 def check(tint, grav, fd_rel=1e-4):
     P, T, cvz, _ = load_restart(tint, grav)
     T = np.asarray(T, float)
@@ -33,11 +38,11 @@ def check(tint, grav, fd_rel=1e-4):
     print(f"=== Teff {tint} K, g {grav} m/s^2, {nlev} levels")
 
     # 1. locality
-    base = cr._props(cr._at(T))
+    base = props(cr._at(T))
     leaked = 0.0
     for k in (0, 20, nlev // 2, nlev - 1):
         Tp = T.copy(); Tp[k] *= 1 + 1e-3
-        pert = cr._props(cr._at(Tp))
+        pert = props(cr._at(Tp))
         changed = [i for i in range(nlev - 1) if any(np.any(p[i] != b[i]) for p, b in zip(pert, base))]
         expect = [i for i in (k - 1, k) if 0 <= i < nlev - 1]
         other = [i for i in changed if i not in expect]

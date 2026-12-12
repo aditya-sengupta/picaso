@@ -3303,7 +3303,15 @@ class inputs():
                      ((t_interp)  * (p_interp)   * log_abunds[i_t_hi_p_hi,:]) + 
                      ((1-t_interp)* (p_interp)   * log_abunds[i_t_low_p_hi,:]) ) 
 
-        self.inputs['atmosphere']['profile'][species] = pd.DataFrame(abunds)
+        # one concat instead of inserting the species one column at a time (each pandas insert
+        # costs an option lookup; ~50x faster for ~50 species on ~90 levels). Columns keep the
+        # order the per-column assignment gave: existing ones in place, new species appended.
+        profile = self.inputs['atmosphere']['profile']
+        species = list(species)
+        order = list(profile.columns) + [s for s in species if s not in profile.columns]
+        new = pd.DataFrame(abunds, columns=species, index=profile.index)
+        self.inputs['atmosphere']['profile'] = pd.concat(
+            [profile.drop(columns=[s for s in species if s in profile.columns]), new], axis=1)[order]
 
     def add_pt(self, T=None, P=None,P_config=None):
         """

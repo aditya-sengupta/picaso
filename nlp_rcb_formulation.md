@@ -82,10 +82,8 @@ Everything is exact.
    Trial levels are solved loosely (|G| < 1e-4). A level is tightened when its deciding quantity is close to zero, and the answer is always solved to the final tolerance. Temperatures are clipped to PICASO's limit of 5199.9 K. Starting deep (all radiative above the bottom) is avoided: that root can reach 6,600–11,000 K.
 
 **Chemistry and opacities.** `solve_rce` uses `CoupledFluxResidual`, which recomputes chemistry and opacities at every T the solver evaluates. So r, G and the stability tests are self-consistent at every iterate; there is no outer loop.
-- The flux Jacobian includes d(opacity)/dT exactly. It combines forward-mode derivatives of the thermal solver with respect to each layer's dtau, w0 and cosb (`thermal_flux_jacobian_full`) with their T-derivatives from the chemistry and opacity tables (`CoupledFluxResidual.optical_derivatives`). It is computed once per Newton solve and then Broyden-updated.
-- By default (`refresh='lazy'`), chemistry and opacities are not refreshed at every T. Between refreshes the residual is the linearized model r_frozen(T; T_ref) + J_opa (T − T_ref).
-  - A refresh happens when the model residual falls below a fraction of the opacity term, when T leaves a trust radius around T_ref, or when the model says converged.
-  - Every solve ends on a fresh point, so r, G and the stability tests at every accepted point use chemistry at that point's T.
+- The flux Jacobian includes d(opacity)/dT exactly. It combines forward-mode derivatives of the thermal solver with respect to each layer's dtau, w0 and cosb (`thermal_flux_jacobian_full`) with their T-derivatives from the chemistry and opacity tables (`CoupledFluxResidual.optical_derivatives`). It is computed at the start of each Newton solve and then Broyden-updated; whenever the line search fails with an updated Jacobian, the exact one is recomputed.
+- A lazy variant that refreshed chemistry only when a heuristic asked was removed: with cached continuum tables a rebuild costs ~20 ms, refreshing at every T was faster, and the lazy variant could stall from an isothermal start.
 
 The optimum generally sits exactly on a grid level, because r just below the RCB changes sign between consecutive layers. The answer is then the same as PICASO's discrete RCB, at no extra cost.
 

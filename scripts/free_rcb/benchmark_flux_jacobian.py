@@ -34,6 +34,14 @@ def timeit(f, n):
     return out, float(np.median(ts))
 
 
+def analytic(fr, T, nblocks):
+    """The exact frozen-opacity Jacobian with the kernel split over nblocks threads."""
+    from picaso.flux_jacobian import thermal_flux_jacobian
+    Jlev, Jmid = thermal_flux_jacobian(fr.Atmosphere, fr.OpacityWEd, fr.OpacityNoEd, fr.ScatteringPhase,
+                                       fr.Disco, fr.Opagrid, T=T, nblocks=nblocks)
+    return fr.rfaci * np.concatenate([Jlev[:1], Jmid[:-1]]) / fr.norm
+
+
 def main(cases):
     nthreads = numba.get_num_threads()
     for tint, grav in cases:
@@ -45,9 +53,7 @@ def main(cases):
 
         # warm up numba (compilation excluded from timings)
         fr.jacobian(T, method='analytic')
-        fr.jacobian_nblocks = nthreads
-        fr.jacobian(T, method='analytic')
-        fr.jacobian_nblocks = 1
+        analytic(fr, T, nthreads)
 
         # ---- accuracy
         Jref = central_fd(fr, T)
@@ -59,9 +65,7 @@ def main(cases):
         print(f"    analytic : max|dJ|/max|J| = {np.max(np.abs(Ja - Jref)) / scale:.1e}, worst column rel err = {col(Ja).max():.1e}")
         print(f"    fd (3 K) : max|dJ|/max|J| = {np.max(np.abs(Jfd - Jref)) / scale:.1e}, worst column rel err = {col(Jfd).max():.1e}, "
               f"median column rel err = {np.median(col(Jfd)):.1e}")
-        fr.jacobian_nblocks = nthreads
-        Jp = fr.jacobian(T, method='analytic')
-        fr.jacobian_nblocks = 1
+        Jp = analytic(fr, T, nthreads)
         print(f"    analytic parallel vs serial: max|d| = {np.max(np.abs(Jp - Ja)):.1e}")
         # singular values: does the exact Jacobian change the conditioning picture?
         n1 = int(cvz[1])
@@ -76,9 +80,7 @@ def main(cases):
         _, t_flux = timeit(one_flux, 20)
         _, t_fd = timeit(lambda: fr.jacobian(T, method='fd'), 3)
         _, t_an = timeit(lambda: fr.jacobian(T, method='analytic'), 10)
-        fr.jacobian_nblocks = nthreads
-        _, t_anp = timeit(lambda: fr.jacobian(T, method='analytic'), 10)
-        fr.jacobian_nblocks = 1
+        _, t_anp = timeit(lambda: analytic(fr, T, nthreads), 10)
         print(f"  timing (median):")
         print(f"    one get_fluxes call         : {t_flux * 1e3:8.1f} ms")
         print(f"    fd Jacobian ({N + 1} calls)     : {t_fd * 1e3:8.1f} ms  (= {t_fd / t_flux:.0f} flux calls)")

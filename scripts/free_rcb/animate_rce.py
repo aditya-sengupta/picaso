@@ -106,7 +106,7 @@ def get_fluxes_{i}(Atmosphere, OpacityWEd, OpacityNoEd, ScatteringPhase, Disco, 
 
     # warm up the new solver's kernels (compiles get_fluxes too)
     Pg, Tg, ng = load_initial_guess(1000, 1000)
-    cr = CoupledFluxResidual(make_bundle(1000, 1000, Pg, Tg, ng), opacity_ck, Tg, nblocks=4)
+    cr = CoupledFluxResidual(make_bundle(1000, 1000, Pg, Tg, ng), opacity_ck, Tg)
     cr(Tg); cr.jacobian(Tg); cr.jacobian(Tg, method='analytic')
 
     print(f'PICASO from isothermal {tiso:.0f} K (nstr guess {n0})', flush=True)
@@ -136,8 +136,7 @@ def get_fluxes_{i}(Atmosphere, OpacityWEd, OpacityNoEd, ScatteringPhase, Disco, 
     rcb_nlp.RCBPressureSystem.residual = residual
     print(f'new solver from isothermal {tiso:.0f} K (start level {SHALLOW_START})', flush=True)
     clock[0] = time.perf_counter()
-    res = solve_rce(make_bundle(tint, grav, P, T0, SHALLOW_START), opacity_ck, T0, SHALLOW_START, adiabat,
-                    nblocks=4, verbose=False)
+    res = solve_rce(make_bundle(tint, grav, P, T0, SHALLOW_START), opacity_ck, T0, SHALLOW_START, adiabat, verbose=False)
     wall_n = time.perf_counter() - clock[0]
     rcb_nlp.RCBPressureSystem.residual = orig_residual
     print(f'  new solver: {wall_n:.1f} s, RCB layer {res["rcb_layer"]} (P {res["P_rcb"]:.4g} bar), '

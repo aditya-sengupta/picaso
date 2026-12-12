@@ -111,9 +111,7 @@ def warm_up(opacity_ck, nblocks_list):
     bundle.atmosphere(mh=1, cto_relative=1, chem_method='visscher')
     fr = FluxResidual.from_bundle(bundle, opacity_ck, temperature=temp_guess)
     fr(temp_guess)
-    for nb in nblocks_list:
-        fr.jacobian_nblocks = nb
-        fr.jacobian(temp_guess, method='analytic')
+    fr.jacobian(temp_guess, method='analytic')   # one compile serves every nblocks
 
 
 def report(teff, grav, results):

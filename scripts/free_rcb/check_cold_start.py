@@ -20,7 +20,7 @@ args = ap.parse_args()
 
 # compile kernels first
 P, Tg, n0 = load_initial_guess(1000, 1000)
-cr = CoupledFluxResidual(make_bundle(1000, 1000, P, Tg, n0), opacity_ck, Tg, nblocks=4)
+cr = CoupledFluxResidual(make_bundle(1000, 1000, P, Tg, n0), opacity_ck, Tg)
 cr(Tg); cr.jacobian(Tg); cr.jacobian(Tg, method='analytic')
 
 for m in args.models:
@@ -28,7 +28,7 @@ for m in args.models:
     P, Tg, n0 = load_initial_guess(tint, grav)
     _, T_picaso, cvz, _ = load_restart(tint, grav)
     try:
-        warm = solve_rce(make_bundle(tint, grav, P, Tg, n0), opacity_ck, Tg, SHALLOW_START, adiabat, nblocks=4,
+        warm = solve_rce(make_bundle(tint, grav, P, Tg, n0), opacity_ck, Tg, SHALLOW_START, adiabat,
                          verbose=False)
         print(f'=== Teff {tint} K, g {grav} m/s^2: PICASO RCB layer {int(cvz[1])}; from stored guess: '
               f'RCB layer {warm["rcb_layer"]}, {warm["wall"]:.1f} s', flush=True)
@@ -41,8 +41,7 @@ for m in args.models:
         n_start = SHALLOW_START
         t0 = time.perf_counter()
         try:
-            out = solve_rce(make_bundle(tint, grav, P, T0, n_start), opacity_ck, T0, n_start, adiabat,
-                            nblocks=4, verbose=False)
+            out = solve_rce(make_bundle(tint, grav, P, T0, n_start), opacity_ck, T0, n_start, adiabat, verbose=False)
         except Exception as e:
             print(f'  isothermal {fac * tint:.0f} K: FAILED after {time.perf_counter() - t0:.1f} s: '
                   f'{type(e).__name__}: {e}', flush=True)

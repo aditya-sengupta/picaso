@@ -12,7 +12,8 @@ without leaving compiled code:
 cProfile covers the Python parts (chemistry, opacities, profile/find_strat). The new solver's
 kernels are compiled functions called from Python, so cProfile sees them directly.
 
-Usage: python profile_solvers.py [tint grav] [--skip-picaso]   (default 2000 100)
+Usage: python profile_solvers.py [tint grav] [--skip-picaso] [--isothermal]   (default 2000 100)
+--isothermal starts both solvers from T = Teff everywhere instead of the stored guess.
 """
 import cProfile
 import inspect
@@ -31,6 +32,8 @@ SKIP_PICASO = '--skip-picaso' in sys.argv
 _pos = [a for a in sys.argv[1:] if not a.startswith('--')]
 tint, grav = (int(a) for a in _pos[:2]) if len(_pos) > 1 else (2000, 100)
 P, Tg, n0 = load_initial_guess(tint, grav)
+if '--isothermal' in sys.argv:
+    Tg = np.full(len(P), float(tint))
 
 # ------------------------------------------------------------------ timed get_fluxes wrappers
 LABELS = ['initial flux', 'FD Jacobian columns', 'line search']
@@ -120,7 +123,7 @@ def report(title, wall, rows):
 
 
 # ------------------------------------------------------------------ compile the new solver's kernels
-cr = CoupledFluxResidual(make_bundle(tint, grav, P, Tg, n0), opacity_ck, Tg, nblocks=4)
+cr = CoupledFluxResidual(make_bundle(tint, grav, P, Tg, n0), opacity_ck, Tg)
 cr(Tg); cr.jacobian(Tg); cr.jacobian(Tg, method='analytic')
 
 # ------------------------------------------------------------------ PICASO
@@ -154,7 +157,7 @@ if not SKIP_PICASO:
 prof = cProfile.Profile()
 t0 = time.perf_counter()
 prof.enable()
-res = solve_rce(make_bundle(tint, grav, P, Tg, n0), opacity_ck, Tg, SHALLOW_START, adiabat, nblocks=4, verbose=False)
+res = solve_rce(make_bundle(tint, grav, P, Tg, n0), opacity_ck, Tg, SHALLOW_START, adiabat, verbose=False)
 prof.disable()
 wall_n = time.perf_counter() - t0
 gf, ngf = cum(prof, '_get_fluxes')                       # FluxResidual -> compiled get_fluxes
@@ -168,7 +171,6 @@ ck, nck = cum(prof, 'get_pre_mix_ck')
 compop, ncompop = cum(prof, 'compute_opacity')
 addpt, naddpt = cum(prof, 'add_pt')
 print(f'\nnew solver: RCB layer {res["rcb_layer"]}, {res["newton_its"]} Newton its, {res["jacobians"]} Jacobians, '
-      f'{res["refreshes"]} refreshes ({res["opacity_jacobians"]} opacity Jacobians), '
       f'{res["chemistry_rebuilds"]} chemistry rebuilds')
 rows = [('flux evaluations (get_fluxes)', gf, ngf),
         ('frozen-opacity Jacobian kernel', jf, njf),

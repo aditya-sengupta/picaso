@@ -185,16 +185,18 @@ class ATMSETUP():
 
         
         #COMPUTE THE MOLECULAT WEIGHTS OF THE MOLECULES
-        weights = pd.DataFrame({})
+        #(collected in a dict and turned into a DataFrame once: inserting pandas columns one at a
+        #time costs an option lookup per column)
+        weights = {}
 
         #Cycle through each column
-        self.molecules = np.array([],dtype=str)
+        molecules = []
 
         for i in read.keys():
             if i in ['pressure', 'temperature']: continue
             try:
-                weights[i] = pd.Series([self.get_weights([i])[i]])
-                self.molecules = np.concatenate((self.molecules ,np.array([i])))
+                weights[i] = [self.get_weights([i])[i]]
+                molecules.append(i)
             except:
                 if i == 'e-':
                     self.level['electrons'] = read['e-'].values
@@ -210,12 +212,14 @@ class ATMSETUP():
                     self.add_warnings("Ignoring %s in input file, not recognized molecule" % i)
                     
         
-        self.weights = weights 
+        self.molecules = np.array(molecules, dtype=str)
+        self.weights = pd.DataFrame(weights)
 
         #DEFINE MIXING RATIOS
         self.level['mixingratios'] = read[list(weights.keys())]
-        self.layer['mixingratios'] = 0.5*(self.level['mixingratios'][1:].reset_index(drop=True) + 
-                            self.level['mixingratios'][0:-1].reset_index(drop=True))
+        mix = self.level['mixingratios'].to_numpy()
+        self.layer['mixingratios'] = pd.DataFrame(0.5*(mix[1:] + mix[:-1]),
+                                                  columns=self.level['mixingratios'].columns)
 
         self.level['temperature'] = read['temperature'].values
         self.level['pressure_bar'] = read['pressure'].values

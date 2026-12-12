@@ -19,7 +19,7 @@ import time
 import numpy as np
 
 from reference_models import load_initial_guess, load_restart, make_bundle, opacity_ck, adiabat
-from picaso.rcb_nlp import LazyCoupledFluxResidual, RCBPressureSystem, solve_rcb_pressure, T_MAX
+from picaso.rcb_nlp import CoupledFluxResidual, RCBPressureSystem, solve_rcb_pressure, T_MAX
 
 ap = argparse.ArgumentParser()
 ap.add_argument('--reference', default=None, help='npz from plot_rce_comparison.py --cache')
@@ -42,11 +42,11 @@ for tint, grav, k0 in CASES:
                                          [(f'isothermal {tint} K', np.full(len(P), float(tint)))])
     for label, T0 in starts:
         t0 = time.perf_counter()
-        fr = LazyCoupledFluxResidual(make_bundle(tint, grav, P, T0, k0), opacity_ck, T0, nblocks=4)
+        fr = CoupledFluxResidual(make_bundle(tint, grav, P, T0, k0), opacity_ck, T0)
         system = RCBPressureSystem(fr, adiabat)
         try:
             lnT, s, info = solve_rcb_pressure(system, np.log(T0), np.log(P[k0]), G_tol=1e-7,
-                                              newton_max_iter=80, broyden=True)
+                                              newton_max_iter=80)
         except Exception as e:
             print(f'{tint} K, g {grav}, {label}, RCB guess {k0}: FAILED: {type(e).__name__}: {e}', flush=True)
             continue

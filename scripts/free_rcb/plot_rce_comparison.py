@@ -31,7 +31,7 @@ def run_new(cache):
     out, save = {}, {}
     for tint, grav in MODELS:
         P, Tg, n0 = load_initial_guess(tint, grav)
-        r = solve_rce(make_bundle(tint, grav, P, Tg, n0), opacity_ck, Tg, SHALLOW_START, adiabat, nblocks=4,
+        r = solve_rce(make_bundle(tint, grav, P, Tg, n0), opacity_ck, Tg, SHALLOW_START, adiabat,
                       verbose=False)
         out[(tint, grav)] = (r['temperature'], r['P_rcb'], r['rcb_layer'])
         save[f'T_{tint}_{grav}'], save[f'P_rcb_{tint}_{grav}'] = r['temperature'], r['P_rcb']
