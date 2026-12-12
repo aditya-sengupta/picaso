@@ -31,7 +31,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from reference_models import (load_restart, load_initial_guess, make_bundle, opacity_ck,  # noqa: E402
                               adiabat)
 from picaso import climate  # noqa: E402
-from picaso.rcb_nlp import FluxResidual, solve_rce  # noqa: E402
+from picaso.rcb_nlp import FluxResidual, solve_rce, SHALLOW_START  # noqa: E402
 
 DEFAULT_MODELS = ['400,1000', '700,316', '1000,1000', '1500,100', '2000,100']
 
@@ -56,7 +56,7 @@ def run_picaso(tint, grav, jacobian):
 def run_rcb_pressure(tint, grav):
     P, Tg, n0 = load_initial_guess(tint, grav)
     bundle = make_bundle(tint, grav, P, Tg, n0)
-    out = solve_rce(bundle, opacity_ck, Tg, n0, adiabat, nblocks=NBLOCKS, verbose=False)
+    out = solve_rce(bundle, opacity_ck, Tg, SHALLOW_START, adiabat, nblocks=NBLOCKS, verbose=False)
     return dict(T=out['temperature'], rcb_level=out['rcb_layer'] if out['f'] == 0 else out['rcb_layer'] + 1,
                 P_rcb=out['P_rcb'], f=out['f'], converged=int(out['converged']), wall=out['wall'],
                 limited_by=out['limited_by'], newton_its=out['newton_its'], jacobians=out['jacobians'],

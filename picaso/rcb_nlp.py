@@ -18,6 +18,10 @@ OpagridT = namedtuple('Opagrid', ['nwno', 'delta_wno', 'wno', 'ngauss', 'gauss_w
 InjectionBundleT = namedtuple('InjectionBundle', ['inject_energy', 'inject_beam', 'wave_in', 'pm', 'hratio', 'beam_profile'])
 
 
+T_MAX = 5199.9   # upper temperature limit on solver iterates (K), as in main PICASO
+SHALLOW_START = 40   # default starting RCB level for the bracketing search (above any expected RCB)
+
+
 def make_opagrid(opacityclass, teff):
     """Same Opagrid construction as `inputs.climate` in justdoit.py."""
     min_temp = min(opacityclass.temps)
@@ -130,6 +134,20 @@ class FluxResidual:
         # layer arrays are allocated with length nlevel; only the first nlevel-1 entries are layers
         return flux_net, flux_net_midpt[:-1]
 
+    def _seed(self, T, Flev, Fmid):
+        """Cache r(T) from thermal net fluxes a Jacobian kernel computed in the same pass."""
+        if self._vis is not None:
+            fv, fvl = self._vis
+        elif not self.compute_reflected:
+            fv = fvl = np.zeros(self.nlevel)
+        else:
+            return                     # the visible part needs one get_fluxes call first
+        r = np.empty(self.nlevel)
+        r[0] = self.rfaci * Flev[0] + self.rfacv * fv[0] + self.tidal[0]
+        r[1:] = (self.rfaci * Fmid + self.rfacv * fvl + self.tidal)[:-1]
+        r /= self.norm
+        self._cache_key, self._cache_val = np.asarray(T, dtype=float).tobytes(), r
+
     def __call__(self, T):
         """Normalized residual vector r(T), length nlevel."""
         T = np.asarray(T, dtype=float)
@@ -156,11 +174,15 @@ class FluxResidual:
         T = np.asarray(T, dtype=float)
         if method == 'analytic':
             from .flux_jacobian import thermal_flux_jacobian
-            Jlev, Jmid = thermal_flux_jacobian(
+            # r(T) can come from the same pass (slightly dearer kernel): only if it isn't cached
+            want = T.tobytes() != self._cache_key
+            Jlev, Jmid, Flev, Fmid = thermal_flux_jacobian(
                 self.Atmosphere, self.OpacityWEd, self.OpacityNoEd, self.ScatteringPhase, self.Disco,
                 self.Opagrid, T=T, do_holes=self.do_holes, fhole=self.fhole or 0.0,
                 hole_OpacityWEd=self.holes[0], hole_OpacityNoEd=self.holes[1],
-                nblocks=getattr(self, 'jacobian_nblocks', 1))
+                nblocks=getattr(self, 'jacobian_nblocks', 1), return_flux=True, compute_flux=want)
+            if want:
+                self._seed(T, Flev, Fmid)
             J = np.empty((self.nlevel, self.nlevel))
             J[0] = Jlev[0]
             J[1:] = Jmid[:-1]
@@ -355,6 +377,14 @@ class RCBPressureSystem:
         self.N = len(self.P)
         self.n_flux = 0
         self.n_jac = 0
+        # iterates are clipped to [T_min, T_max] like t_start's "artificial damper"; T_max = 5199.9 K
+        # as in main PICASO, T_min = the opacity grid's tmin when the residual carries one
+        self.T_max = T_MAX
+        opagrid = getattr(getattr(fr, 'fr_ref', None) or getattr(fr, '_fr', None) or fr, 'Opagrid', None)
+        self.T_min = float(opagrid.tmin) if opagrid is not None else 0.0
+
+    def clip(self, lnT):
+        return np.clip(lnT, np.log(max(self.T_min, 1e-300)), np.log(self.T_max))
 
     def parts(self, lnT, s):
         T = np.exp(lnT)
@@ -374,8 +404,9 @@ class RCBPressureSystem:
 
     def jacobian(self, lnT, s):
         """(G, dG/dlnT [N x N], dG/ds [N]) with the exact flux Jacobian."""
+        # the Jacobian first: its kernel also computes r(T), so parts() below reuses it
+        Jr = self.fr.jacobian(np.exp(lnT), method=self.jacobian_method) * np.exp(lnT)[None, :]   # dr/dlnT
         T, r, nabla, g, dg_lo, dg_hi, f, df = self.parts(lnT, s)
-        Jr = self.fr.jacobian(T, method=self.jacobian_method) * T[None, :]   # dr/dlnT
         self.n_jac += 1
         N, k = self.N, self.kappa
         G = np.empty(N)
@@ -409,20 +440,22 @@ class RCBPressureSystem:
         if getattr(self.fr, 'lazy', False):
             return self._solve_lazy(s, lnT0, tol=tol, max_iter=max_iter, max_dlnT=max_dlnT, broyden=broyden)
         lnT = np.array(lnT0, dtype=float)
-        G = self.residual(lnT, s)
+        # Jacobian first: its kernel also returns r(lnT0), so the start costs no separate flux call
+        G, J, _ = self.jacobian(lnT, s)
         hist = [float(np.max(np.abs(G)))]
-        J = None
+        J_current = True
         refreshed = False
         for _ in range(max_iter):
             if hist[-1] < tol:
                 break
-            if J is None or not broyden:
+            if J is None or (not broyden and not J_current):
                 G, J, _ = self.jacobian(lnT, s)
+            J_current = False
             step = np.linalg.solve(J, -G)
             step *= min(1.0, max_dlnT / np.max(np.abs(step)))
             alpha = 1.0
             while True:
-                G_new = self.residual(lnT + alpha * step, s)
+                G_new = self.residual(self.clip(lnT + alpha * step), s)
                 if np.max(np.abs(G_new)) < (1 - 1e-4 * alpha) * hist[-1] or alpha < 1e-6:
                     break
                 alpha *= 0.5
@@ -431,8 +464,8 @@ class RCBPressureSystem:
                     J, refreshed = None, True
                     continue
                 break
-            dy = alpha * step
-            if broyden:
+            dy = self.clip(lnT + alpha * step) - lnT
+            if broyden and dy @ dy > 0:      # dy = 0 if the step was clipped away entirely
                 J = J + np.outer(G_new - G - J @ dy, dy) / (dy @ dy)
             lnT, G = lnT + dy, G_new
             hist.append(float(np.max(np.abs(G))))
@@ -465,12 +498,12 @@ class RCBPressureSystem:
             return float(np.max(np.abs(G)))
 
         lnT = np.array(lnT0, dtype=float)
-        G = self.residual(lnT, s)
+        G, J, _ = self.jacobian(lnT, s)               # Jacobian first: its kernel also gives r
         phase_start, G_start = lnT.copy(), gnorm(G)   # model value at the phase start
         G_true_prev = None
         eta = eta0
-        J = None
-        refreshed_J = False
+        refreshed_J = True
+        J_current = True       # J was computed at the current lnT
         its = 0
         force = False
         while True:
@@ -514,16 +547,17 @@ class RCBPressureSystem:
                     continue
             if its >= max_iter:
                 break
-            if J is None or not broyden:
+            if J is None or (not broyden and not J_current):
                 G, J, _ = self.jacobian(lnT, s)
                 refreshed_J = True
+            J_current = False
             step = np.linalg.solve(J, -G)
             drift = float(np.max(np.abs(lnT - np.log(fr.T_ref))))
             cap = min(max_dlnT, max(fr.radius - drift, 0.25 * fr.radius))
             step *= min(1.0, cap / np.max(np.abs(step)))
             alpha = 1.0
             while True:
-                G_new = self.residual(lnT + alpha * step, s)
+                G_new = self.residual(self.clip(lnT + alpha * step), s)
                 if gnorm(G_new) < (1 - 1e-4 * alpha) * Gn or alpha < 1e-6:
                     break
                 alpha *= 0.5
@@ -536,8 +570,8 @@ class RCBPressureSystem:
                     force = True
                     continue
                 break
-            dy = alpha * step
-            if broyden:
+            dy = self.clip(lnT + alpha * step) - lnT
+            if broyden and dy @ dy > 0:      # dy = 0 if the step was clipped away entirely
                 J = J + np.outer(G_new - G - J @ dy, dy) / (dy @ dy)
                 refreshed_J = False
             lnT, G = lnT + dy, G_new
@@ -648,24 +682,30 @@ def _rcb_state(system, lnT, s):
 
 
 def solve_rcb_pressure(system, lnT0, s0, s_tol=1e-3, G_tol=1e-9, walk_tol=1e-4, margin_factor=20.0,
-                       max_halvings=8, newton_max_iter=30, broyden=False, verbose=False):
+                       max_halvings=8, newton_max_iter=30, broyden=False, k_max=None,
+                       bracket_halvings=3, verbose=False):
     """
     Reduced-space solve of   max s  s.t.  G(y; s) = 0,  every (partly) radiative layer stable.
 
     y(s) is followed by a tangent predictor + Newton corrector (RCBPressureSystem.tangent /
-    .solve), halving the step in s if Newton fails. The search moves level by level:
+    .solve), halving the step in s if Newton fails. The search brackets the RCB level:
 
-    * at a grid level k (layers < k radiative, >= k convective), the RCB can move into layer k
-      only if r in layer k is >= 0: inside the RCB layer nabla - grad_ad = -f r / ((1-f) kappa),
-      so r < 0 makes it unstable for any f > 0 and the answer is s = ln P[k] exactly;
-    * otherwise step to level k+1; if a fully radiative layer has become unstable there, the
-      answer lies inside layer k and is found by bisection (to s_tol of the layer's width).
+    * start at a shallow grid level (s0, snapped; e.g. level 40), where the radiative zone is small
+      and the starting solve is feasible; if its radiative layers are unstable, move up first;
+    * a level m is *good* if the curve can be followed to it from the deepest good level found so
+      far (predictor-corrector, at most bracket_halvings step halvings), its radiative layers are
+      stable, and r in layer m is >= 0 (the RCB can enter layer m: inside the RCB layer
+      nabla - grad_ad = -f r / ((1-f) kappa)). A failed continuation counts as too deep;
+    * bisect on m between the start and k_max (default: the deepest level). Every trial starts
+      from a good, feasible point. This assumes a single change from good to not good;
+    * with good level lo and bad level hi = lo + 1: if hi is stable (so r < 0 in its next layer)
+      the answer is s = ln P[hi] exactly; otherwise a radiative layer reaches the adiabat inside
+      layer lo, and the answer is found by bisection in s (to s_tol of the layer's width).
 
-    Intermediate levels are only solved to |G| < walk_tol; a level is re-solved to G_tol when
-    the quantity that decides it (max nabla - grad_ad of the radiative layers, or r in the next
-    layer) is within margin_factor * walk_tol of zero. The returned point is always solved to
-    G_tol. s0 is snapped to the nearest grid level; an unstable start moves up first.
-    Returns (lnT, s, info).
+    Trial levels are only solved to |G| < walk_tol; a level is re-solved to G_tol when the
+    quantity that decides it (max nabla - grad_ad of the radiative layers, or r in the next layer)
+    is within margin_factor * walk_tol of zero. The returned point is always solved to G_tol.
+    Returns (lnT, s, info); info['bracket'] lists the trial levels and their verdicts.
     """
     lnP = system.lnP
     N = system.N
@@ -677,19 +717,20 @@ def solve_rcb_pressure(system, lnT0, s0, s_tol=1e-3, G_tol=1e-9, walk_tol=1e-4, 
         stats['newton_its'] += info['iterations']
         return lnT, info['max_abs_G']
 
-    def move(lnT, s_from, s_to, tol, depth=0):
+    def move(lnT, s_from, s_to, tol, depth=0, halvings=None):
         """Follow the curve from (lnT, s_from) to s_to, solving to |G| < tol."""
-        pred = lnT + (s_to - s_from) * system.tangent(lnT, s_from)
+        halvings = max_halvings if halvings is None else halvings
+        pred = system.clip(lnT + (s_to - s_from) * system.tangent(lnT, s_from))
         stats['tangents'] += 1
         lnT_new, G = newton_at(s_to, pred, tol)
         if G < tol:
             return lnT_new
-        if depth >= max_halvings:
+        if depth >= halvings:
             raise RuntimeError(f'path following failed between s={s_from:.5f} and {s_to:.5f} (|G|={G:.1e})')
         stats['halvings'] += 1
         s_mid = 0.5 * (s_from + s_to)
-        lnT_mid = move(lnT, s_from, s_mid, tol, depth + 1)
-        return move(lnT_mid, s_mid, s_to, tol, depth + 1)
+        lnT_mid = move(lnT, s_from, s_mid, tol, depth + 1, halvings)
+        return move(lnT_mid, s_mid, s_to, tol, depth + 1, halvings)
 
     def level(k, lnT, tol):
         """State at grid level k; re-solve to G_tol if a decision there is marginal."""
@@ -722,21 +763,8 @@ def solve_rcb_pressure(system, lnT0, s0, s_tol=1e-3, G_tol=1e-9, walk_tol=1e-4, 
         k -= 1
         lnT, h_rad, r, tol = level(k, lnT, walk_tol)
 
-    # stable at level k: deepen while the RCB can enter the next layer
-    s_star = None
-    while s_star is None:
-        if r[k + 1] < 0.0:
-            s_star, where = lnP[k], 'level (next layer would need negative convective flux)'
-            break
-        if k + 1 >= N - 1:
-            s_star, where = lnP[k], 'bottom of the grid'
-            break
-        lnT_next = move(lnT, lnP[k], lnP[k + 1], walk_tol)
-        lnT_next, h_next, r_next, tol_next = level(k + 1, lnT_next, walk_tol)
-        if stable(h_next, -np.inf):
-            k, lnT, r, tol = k + 1, lnT_next, r_next, tol_next
-            continue
-        # a radiative layer turns superadiabatic inside layer k: bisect (at full accuracy)
+    def bisect_layer(k, lnT):
+        """A radiative layer turns superadiabatic inside layer k: bisect (at full accuracy)."""
         lo, hi = lnP[k], lnP[k + 1]
         lnT_lo, _ = newton_at(lo, lnT, G_tol)
         while hi - lo > s_tol * (lnP[k + 1] - lnP[k]):
@@ -747,7 +775,39 @@ def solve_rcb_pressure(system, lnT0, s0, s_tol=1e-3, G_tol=1e-9, walk_tol=1e-4, 
                 lo, lnT_lo = mid, lnT_mid
             else:
                 hi = mid
-        s_star, lnT, where = lo, lnT_lo, 'inside a layer (a radiative layer reaches the adiabat)'
+        return lo, lnT_lo, 'inside a layer (a radiative layer reaches the adiabat)'
+
+    # bisect on the level: good(m) = continuation converges, stable, r[m+1] >= 0
+    s_star = None
+    stats['bracket'] = []
+    k_end = N - 2 if k_max is None else int(min(k_max, N - 2))
+    lo, lnT_lo, r_lo = k, lnT, r
+    hi, hi_state = k_end + 1, None          # k_end + 1: sentinel, never evaluated
+    if r_lo[lo + 1] < 0.0:
+        s_star, where = lnP[lo], 'level (next layer would need negative convective flux)'
+    while s_star is None and hi - lo > 1:
+        m = (lo + hi) // 2
+        try:
+            lnT_m = move(lnT_lo, lnP[lo], lnP[m], walk_tol, halvings=bracket_halvings)
+            lnT_m, h_m, r_m, _ = level(m, lnT_m, walk_tol)
+            is_stable = stable(h_m, -np.inf)
+            good = is_stable and r_m[m + 1] >= 0.0
+        except RuntimeError:
+            is_stable, good, lnT_m = False, False, None
+            stats['path'].append((m, np.nan, np.nan))
+        stats['bracket'].append((m, 'good' if good else ('r<0' if is_stable else 'too deep')))
+        if good:
+            lo, lnT_lo, r_lo = m, lnT_m, r_m
+        else:
+            hi, hi_state = m, (is_stable, lnT_m)
+    if s_star is None:
+        if hi > k_end:
+            s_star, lnT, where = lnP[lo], lnT_lo, 'bottom of the search range'
+        elif hi_state[0]:
+            # level hi is stable but its next layer needs negative convective flux
+            s_star, lnT, where = lnP[hi], hi_state[1], 'level (next layer would need negative convective flux)'
+        else:
+            s_star, lnT, where = bisect_layer(lo, lnT_lo)
 
     # the answer is always solved to G_tol (and its decision re-checked there)
     lnT_star, G = newton_at(s_star, lnT, G_tol)
@@ -850,8 +910,10 @@ class CoupledFluxResidual:
         fr = self._at(T)
         if fr.do_holes:
             raise NotImplementedError("full Jacobian with patchy clouds")
-        Jlev, Jmid = thermal_flux_jacobian_full(fr.Atmosphere, fr.OpacityWEd, fr.OpacityNoEd, fr.ScatteringPhase,
-                                                fr.Disco, fr.Opagrid, *dprops, T=T, nblocks=self.nblocks)
+        Jlev, Jmid, Flev, Fmid = thermal_flux_jacobian_full(fr.Atmosphere, fr.OpacityWEd, fr.OpacityNoEd,
+                                                            fr.ScatteringPhase, fr.Disco, fr.Opagrid, *dprops,
+                                                            T=T, nblocks=self.nblocks, return_flux=True)
+        fr._seed(T, Flev, Fmid)
         J = np.empty((fr.nlevel, fr.nlevel))
         J[0] = Jlev[0]
         J[1:] = Jmid[:-1]
@@ -921,7 +983,7 @@ class LazyCoupledFluxResidual(CoupledFluxResidual):
 
 def solve_rce(bundle, opacityclass, T0, rcb_level0, adiabat, nblocks=1, kappa=1.0, G_tol=1e-7,
               newton_max_iter=80, jacobian='full', broyden=True, refresh='lazy', keep_opacity_jacobian=True,
-              verbose=True):
+              k_max=None, verbose=True):
     """
     Radiative-convective equilibrium with a continuous RCB pressure and chemistry/opacities
     consistent with T, in one reduced-space solve (no separate inner/outer loops): the
@@ -929,6 +991,8 @@ def solve_rce(bundle, opacityclass, T0, rcb_level0, adiabat, nblocks=1, kappa=1.
     sees chemistry and opacities at its own T.
 
     `bundle` must have gravity, effective_temp, inputs_climate and atmosphere (chemistry) set.
+    rcb_level0 is the shallow level the bracketing search starts from (SHALLOW_START = 40 in the
+    tests); it should lie above the expected RCB, where the starting solve is feasible.
     jacobian='full' (default): exact Newton, with d(opacity)/dT from the chemistry/opacity
     tables. jacobian='analytic': frozen-opacity Jacobian. broyden=True (default): the Jacobian
     is computed once per Newton solve and then Broyden-updated (fastest in tests with either).
@@ -950,7 +1014,7 @@ def solve_rce(bundle, opacityclass, T0, rcb_level0, adiabat, nblocks=1, kappa=1.
     system = RCBPressureSystem(fr, adiabat, at='top', kappa=kappa, jacobian_method=jacobian)
     lnT, s, info = solve_rcb_pressure(system, np.log(np.asarray(T0, dtype=float)), np.log(P[rcb_level0]),
                                       G_tol=G_tol, newton_max_iter=newton_max_iter, broyden=broyden,
-                                      verbose=verbose)
+                                      k_max=k_max, verbose=verbose)
     return dict(temperature=np.exp(lnT), pressure=P, s=s, P_rcb=info['P_rcb'], rcb_layer=info['rcb_layer'],
                 f=info['f'], limited_by=info['limited_by'], max_abs_G=info['max_abs_G'],
                 converged=info['max_abs_G'] < G_tol, newton_solves=info['newton_solves'],

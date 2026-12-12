@@ -42,11 +42,15 @@ def dplanck_integrated_dT(T, wave, dwave):
 
 
 @njit(cache=True)
-def _jac_one_wavelength(dt, w0, cosb, dB, p0, p1, ubar1, ang_w, surf_reflect, Jlev, Jmid, scale):
+def _jac_one_wavelength(dt, w0, cosb, dB, p0, p1, ubar1, ang_w, surf_reflect, Jlev, Jmid, scale,
+                        ratio, Flev, Fmid, want_flux):
     """
     Add  scale * d(F_net)/dT  for one wavenumber and one correlated-k point into
     Jlev (nlevel x nlevel; net flux at levels) and Jmid (nlevel x nlevel; net flux at layer
     midpoints, last row unused), following get_thermal_1d.
+    Also adds scale * F_net itself into Flev, Fmid: with frozen opacities F_net is linear and
+    homogeneous in the level Planck functions B_j, so F = sum_j (dF/dT_j) * B_j / (dB_j/dT);
+    ratio[j] = B_j / (dB_j/dT) (0 where both underflow). Skipped unless want_flux (~18% of the cost).
     dt, w0, cosb: (nlayer,);  dB: (nlevel,) = d all_b[:, w] / dT;  ang_w: (ng, nt) angle weights.
     """
     nlay = dt.shape[0]
@@ -165,6 +169,21 @@ def _jac_one_wavelength(dt, w0, cosb, dB, p0, p1, ubar1, ang_w, surf_reflect, Jl
             Jp[i, j] = Hc[i] * pos
             Kn[i, j] = Gc[i] * neg
 
+    # per-layer sums over columns weighted by ratio, for the flux recursion (want_flux)
+    JpR = np.zeros(nlay); KnR = np.zeros(nlay); GpR = np.zeros(nlay); HnR = np.zeros(nlay)
+    s1R = np.zeros(nlay); s2R = np.zeros(nlay); a1R = np.zeros(nlay); a2R = np.zeros(nlay)
+    if want_flux:
+        for i in range(nlay):
+            for j in range(N):
+                JpR[i] += Jp[i, j] * ratio[j]
+                KnR[i] += Kn[i, j] * ratio[j]
+                GpR[i] += Gp[i, j] * ratio[j]
+                HnR[i] += Hn[i, j] * ratio[j]
+            for c in range(2):
+                s1R[i] += s1[i, c] * ratio[i + c]
+                s2R[i] += s2[i, c] * ratio[i + c]
+                a1R[i] += a1[i, c] * ratio[i + c]
+                a2R[i] += a2[i, c] * ratio[i + c]
     ng, nt = ubar1.shape
     fm = np.zeros(N)
     fp = np.zeros(N)
@@ -178,6 +197,9 @@ def _jac_one_wavelength(dt, w0, cosb, dB, p0, p1, ubar1, ang_w, surf_reflect, Jl
             fm[:] = 0.0
             fm[0] = (1.0 - np.exp(-tau_top / iu)) * dB[0] * twopi
             Jlev[0, 0] -= wgt * fm[0]
+            fmv = fm[0] * ratio[0]
+            if want_flux:
+                Flev[0] -= wgt * fmv
             for i in range(nlay):
                 ea = np.exp(-dt[i] / iu)
                 eam = np.exp(-0.5 * dt[i] / iu)
@@ -198,12 +220,20 @@ def _jac_one_wavelength(dt, w0, cosb, dB, p0, p1, ubar1, ang_w, surf_reflect, Jl
                     fm[j] = new
                     Jmid[i, j] -= wgt * mid
                     Jlev[i + 1, j] -= wgt * new
+                if want_flux:   # the same recursion for sum_j (column j) * ratio[j]
+                    vmid = fmv * eam + JpR[i] * cJm + KnR[i] * cKm + s1R[i] * q1m + s2R[i] * q2m
+                    fmv = fmv * ea + JpR[i] * cJ + KnR[i] * cK + s1R[i] * q1 + s2R[i] * q2
+                    Fmid[i] -= wgt * vmid
+                    Flev[i + 1] -= wgt * fmv
             # ---- upward sweep: flux_plus at levels and layer midpoints
             fp[:] = 0.0
             fp[N - 1] = (dB[N - 1] + b1[nlay - 1, 1] * iu) * twopi
             fp[N - 2] = b1[nlay - 1, 0] * iu * twopi
             Jlev[N - 1, N - 1] += wgt * fp[N - 1]
             Jlev[N - 1, N - 2] += wgt * fp[N - 2]
+            fpv = fp[N - 1] * ratio[N - 1] + fp[N - 2] * ratio[N - 2]
+            if want_flux:
+                Flev[N - 1] += wgt * fpv
             for i in range(nlay - 1, -1, -1):
                 ea = np.exp(-dt[i] / iu)
                 eam = np.exp(-0.5 * dt[i] / iu)
@@ -224,40 +254,63 @@ def _jac_one_wavelength(dt, w0, cosb, dB, p0, p1, ubar1, ang_w, surf_reflect, Jl
                     fp[j] = new
                     Jmid[i, j] += wgt * mid
                     Jlev[i, j] += wgt * new
+                if want_flux:
+                    vmid = fpv * eam + GpR[i] * cGm + HnR[i] * cHm + a1R[i] * q1m + a2R[i] * q2m
+                    fpv = fpv * ea + GpR[i] * cG + HnR[i] * cH + a1R[i] * q1 + a2R[i] * q2
+                    Fmid[i] += wgt * vmid
+                    Flev[i] += wgt * fpv
 
 
 @njit(cache=True, parallel=True)
-def _thermal_jacobian(T, P, wno, dwni, DTAU, W0, COSB, gauss_wts, ubar1, ang_w, surf_reflect, nthreads_blocks):
+def _thermal_jacobian(T, P, wno, dwni, DTAU, W0, COSB, gauss_wts, ubar1, ang_w, surf_reflect, nthreads_blocks,
+                      want_flux=False):
     nlevel = T.shape[0]
     nwno = wno.shape[0]
     ngauss = gauss_wts.shape[0]
     dB = dplanck_integrated_dT(T, wno, dwni)
+    ratio = np.zeros_like(dB)
+    if want_flux:
+        Bv = _blackbody_integrated(T, wno, dwni)
+        for j in range(nlevel):
+            for w in range(nwno):
+                if dB[j, w] > 0.0:
+                    ratio[j, w] = Bv[j, w] / dB[j, w]
     # per-block accumulators so wavelength blocks can run in parallel without races
     nb = nthreads_blocks
     Jlev_b = np.zeros((nb, nlevel, nlevel))
     Jmid_b = np.zeros((nb, nlevel, nlevel))
+    Flev_b = np.zeros((nb, nlevel))
+    Fmid_b = np.zeros((nb, nlevel))
     for b in prange(nb):
         for w in range(b, nwno, nb):
             for g in range(ngauss):
                 _jac_one_wavelength(DTAU[:, w, g].copy(), W0[:, w, g].copy(), COSB[:, w, g].copy(),
                                     dB[:, w].copy(), P[0], P[1], ubar1, ang_w, surf_reflect,
-                                    Jlev_b[b], Jmid_b[b], gauss_wts[g] * dwni[w])
+                                    Jlev_b[b], Jmid_b[b], gauss_wts[g] * dwni[w],
+                                    ratio[:, w].copy(), Flev_b[b], Fmid_b[b], want_flux)
     Jlev = np.zeros((nlevel, nlevel))
     Jmid = np.zeros((nlevel, nlevel))
+    Flev = np.zeros(nlevel)
+    Fmid = np.zeros(nlevel)
     for b in range(nb):
         Jlev += Jlev_b[b]
         Jmid += Jmid_b[b]
-    return Jlev, Jmid
+        Flev += Flev_b[b]
+        Fmid += Fmid_b[b]
+    return Jlev, Jmid, Flev, Fmid
 
 
 def thermal_flux_jacobian(Atmosphere, OpacityWEd, OpacityNoEd, ScatteringPhase, Disco, Opagrid,
                           T=None, do_holes=False, fhole=0.0, hole_OpacityWEd=None, hole_OpacityNoEd=None,
-                          nblocks=1):
+                          nblocks=1, return_flux=False, compute_flux=None):
     """
     Exact d(flux_net_ir)/dT and d(flux_net_ir_layer)/dT (each nlevel x nlevel, rows = levels /
     layer midpoints, columns = level temperatures) for climate.get_fluxes' thermal branch.
     nblocks > 1 splits the wavenumbers into that many blocks run in parallel (numba threads).
+    return_flux=True also returns flux_net_ir and flux_net_ir_layer (length nlevel) at T, from the
+    same pass; compute_flux=False (with return_flux) skips computing them (zeros are returned).
     """
+    want = bool(return_flux if compute_flux is None else compute_flux)
     T = np.ascontiguousarray(Atmosphere.t_level if T is None else T, dtype=float)
     P = np.ascontiguousarray(Atmosphere.p_level, dtype=float)
     ng, nt = Disco.ng, Disco.nt
@@ -267,14 +320,20 @@ def thermal_flux_jacobian(Atmosphere, OpacityWEd, OpacityNoEd, ScatteringPhase, 
     args = (P, np.asarray(Opagrid.wno, float), np.asarray(Opagrid.delta_wno, float))
     gw = np.asarray(Opagrid.gauss_wts, float)
     sr = float(np.asarray(ScatteringPhase.surf_reflect).ravel()[0]) if np.ndim(ScatteringPhase.surf_reflect) else float(ScatteringPhase.surf_reflect)
-    Jlev, Jmid = _thermal_jacobian(T, *args, np.ascontiguousarray(OpacityNoEd.DTAU), np.ascontiguousarray(OpacityWEd.W0_no_raman),
-                                   np.ascontiguousarray(OpacityNoEd.COSB), gw, ubar1, ang_w, sr, nblocks)
+    Jlev, Jmid, Flev, Fmid = _thermal_jacobian(T, *args, np.ascontiguousarray(OpacityNoEd.DTAU), np.ascontiguousarray(OpacityWEd.W0_no_raman),
+                                               np.ascontiguousarray(OpacityNoEd.COSB), gw, ubar1, ang_w, sr, nblocks,
+                                               want)
     if do_holes:
-        Jl_c, Jm_c = _thermal_jacobian(T, *args, np.ascontiguousarray(hole_OpacityNoEd.DTAU),
-                                       np.ascontiguousarray(hole_OpacityWEd.W0_no_raman),
-                                       np.ascontiguousarray(hole_OpacityNoEd.COSB), gw, ubar1, ang_w, sr, nblocks)
+        Jl_c, Jm_c, Fl_c, Fm_c = _thermal_jacobian(T, *args, np.ascontiguousarray(hole_OpacityNoEd.DTAU),
+                                                   np.ascontiguousarray(hole_OpacityWEd.W0_no_raman),
+                                                   np.ascontiguousarray(hole_OpacityNoEd.COSB), gw, ubar1, ang_w, sr, nblocks,
+                                                   want)
         Jlev = (1 - fhole) * Jlev + fhole * Jl_c
         Jmid = (1 - fhole) * Jmid + fhole * Jm_c
+        Flev = (1 - fhole) * Flev + fhole * Fl_c
+        Fmid = (1 - fhole) * Fmid + fhole * Fm_c
+    if return_flux:
+        return Jlev, Jmid, Flev, Fmid
     return Jlev, Jmid
 
 
@@ -314,9 +373,10 @@ def jacobian_from_context(T, ctx, nblocks):
     """(Jlev, Jmid) at level temperatures T, from a jacobian_context tuple. Callable in nopython."""
     P, wno, dwni, dtau, w0, cosb, gw, ubar1, ang_w, sr, dtau_c, w0_c, cosb_c, f = ctx
     Tc = np.ascontiguousarray(T)
-    Jlev, Jmid = _thermal_jacobian(Tc, P, wno, dwni, dtau, w0, cosb, gw, ubar1, ang_w, sr, nblocks)
+    Jlev, Jmid, _, _ = _thermal_jacobian(Tc, P, wno, dwni, dtau, w0, cosb, gw, ubar1, ang_w, sr, nblocks, False)
     if f > 0.0:
-        Jl_c, Jm_c = _thermal_jacobian(Tc, P, wno, dwni, dtau_c, w0_c, cosb_c, gw, ubar1, ang_w, sr, nblocks)
+        Jl_c, Jm_c, _, _ = _thermal_jacobian(Tc, P, wno, dwni, dtau_c, w0_c, cosb_c, gw, ubar1, ang_w, sr, nblocks,
+                                             False)
         Jlev = (1 - f) * Jlev + f * Jl_c
         Jmid = (1 - f) * Jmid + f * Jm_c
     return Jlev, Jmid
@@ -351,7 +411,7 @@ def _tri_solve_multi(A, B, C, D):
 
 @njit(cache=True)
 def _jac_full_one_wavelength(dt, w0, cb, Bv, dB, Ddt, Dw0, Dcb, p0, p1, ubar1, ang_w, sr,
-                             Jlev, Jmid, scale):
+                             Jlev, Jmid, scale, Flev, Fmid):
     """
     Add  scale * d(F_net)/dT  for one wavenumber and correlated-k point, by forward-mode
     differentiation of fluxes.get_thermal_1d (hard_surface = 0, calc_type = 1) with respect to
@@ -559,6 +619,7 @@ def _jac_full_one_wavelength(dt, w0, cb, Bv, dB, Ddt, Dw0, Dcb, p0, p1, ubar1, a
                 fm_d[c] += et * (Ddt[0, c] * rho / iu) * Bv[0] * twopi
             for j in range(N):
                 Jlev[0, j] -= wgt * fm_d[j]
+            Flev[0] -= wgt * fm
             for i in range(nlay):
                 ea = np.exp(-dt[i] / iu)
                 eam = np.exp(-0.5 * dt[i] / iu)
@@ -571,6 +632,9 @@ def _jac_full_one_wavelength(dt, w0, cb, Bv, dB, Ddt, Dw0, Dcb, p0, p1, ubar1, a
                 q1, q2 = 1.0 - ea, iu * ea + dt[i] - iu
                 q1m, q2m = 1.0 - eam, iu * eam + 0.5 * dt[i] - iu
                 new_v = fm * ea + Jv[i] * cJ + Kv[i] * cK + s1[i] * q1 + s2[i] * q2
+                mid_v = fm * eam + Jv[i] * cJm + Kv[i] * cKm + s1[i] * q1m + s2[i] * q2m
+                Fmid[i] -= wgt * mid_v
+                Flev[i + 1] -= wgt * new_v
                 for j in range(N):
                     mid = fm_d[j] * eam + Jd[i, j] * cJm + Kd[i, j] * cKm
                     new = fm_d[j] * ea + Jd[i, j] * cJ + Kd[i, j] * cK
@@ -600,6 +664,7 @@ def _jac_full_one_wavelength(dt, w0, cb, Bv, dB, Ddt, Dw0, Dcb, p0, p1, ubar1, a
                 fp_d[nlay - 1 + c] += b1_d[nlay - 1, c] * iu * twopi
             for j in range(N):
                 Jlev[N - 1, j] += wgt * fp_d[j]
+            Flev[N - 1] += wgt * fp
             for i in range(nlay - 1, -1, -1):
                 ea = np.exp(-dt[i] / iu)
                 eam = np.exp(-0.5 * dt[i] / iu)
@@ -612,6 +677,9 @@ def _jac_full_one_wavelength(dt, w0, cb, Bv, dB, Ddt, Dw0, Dcb, p0, p1, ubar1, a
                 q1, q2 = 1.0 - ea, iu - (dt[i] + iu) * ea
                 q1m, q2m = 1.0 - eam, iu + 0.5 * dt[i] - (dt[i] + iu) * eam
                 new_v = fp * ea + Gv[i] * cG + Hv[i] * cH + a1[i] * q1 + a2[i] * q2
+                mid_v = fp * eam + Gv[i] * cGm + Hv[i] * cHm + a1[i] * q1m + a2[i] * q2m
+                Fmid[i] += wgt * mid_v
+                Flev[i] += wgt * new_v
                 for j in range(N):
                     mid = fp_d[j] * eam + Gd[i, j] * cGm + Hd[i, j] * cHm
                     new = fp_d[j] * ea + Gd[i, j] * cG + Hd[i, j] * cH
@@ -649,6 +717,8 @@ def _thermal_jacobian_full(T, P, wno, dwni, DTAU, W0, COSB, dDTAU, dW0, dCOSB, g
     nb = nthreads_blocks
     Jlev_b = np.zeros((nb, nlevel, nlevel))
     Jmid_b = np.zeros((nb, nlevel, nlevel))
+    Flev_b = np.zeros((nb, nlevel))
+    Fmid_b = np.zeros((nb, nlevel))
     for b in prange(nb):
         for w in range(b, nwno, nb):
             for g in range(ngauss):
@@ -656,13 +726,17 @@ def _thermal_jacobian_full(T, P, wno, dwni, DTAU, W0, COSB, dDTAU, dW0, dCOSB, g
                                          Bv[:, w].copy(), dB[:, w].copy(),
                                          dDTAU[:, w, g, :].copy(), dW0[:, w, g, :].copy(), dCOSB[:, w, g, :].copy(),
                                          P[0], P[1], ubar1, ang_w, surf_reflect,
-                                         Jlev_b[b], Jmid_b[b], gauss_wts[g] * dwni[w])
+                                         Jlev_b[b], Jmid_b[b], gauss_wts[g] * dwni[w], Flev_b[b], Fmid_b[b])
     Jlev = np.zeros((nlevel, nlevel))
     Jmid = np.zeros((nlevel, nlevel))
+    Flev = np.zeros(nlevel)
+    Fmid = np.zeros(nlevel)
     for b in range(nb):
         Jlev += Jlev_b[b]
         Jmid += Jmid_b[b]
-    return Jlev, Jmid
+        Flev += Flev_b[b]
+        Fmid += Fmid_b[b]
+    return Jlev, Jmid, Flev, Fmid
 
 
 @njit(cache=True)
@@ -682,11 +756,12 @@ def _blackbody_integrated(T, wave, dwave):
 
 
 def thermal_flux_jacobian_full(Atmosphere, OpacityWEd, OpacityNoEd, ScatteringPhase, Disco, Opagrid,
-                               dDTAU, dW0, dCOSB, T=None, nblocks=1):
+                               dDTAU, dW0, dCOSB, T=None, nblocks=1, return_flux=False):
     """
     As thermal_flux_jacobian, plus the optical properties' temperature dependence: dDTAU, dW0,
     dCOSB have shape (nlayer, nwno, ngauss, 2) (derivatives of each layer's DTAU, W0_no_raman,
     COSB with respect to its upper [..., 0] and lower [..., 1] level temperature).
+    return_flux=True also returns flux_net_ir and flux_net_ir_layer at T.
     """
     T = np.ascontiguousarray(Atmosphere.t_level if T is None else T, dtype=float)
     P = np.ascontiguousarray(Atmosphere.p_level, dtype=float)
@@ -696,7 +771,8 @@ def thermal_flux_jacobian_full(Atmosphere, OpacityWEd, OpacityNoEd, ScatteringPh
     ubar1 = np.ascontiguousarray(np.asarray(Disco.ubar1, float).reshape(ng, nt))
     sr = float(np.asarray(ScatteringPhase.surf_reflect).ravel()[0])
     c = np.ascontiguousarray
-    return _thermal_jacobian_full(T, P, c(Opagrid.wno, dtype=float), c(Opagrid.delta_wno, dtype=float),
-                                  c(OpacityNoEd.DTAU, dtype=float), c(OpacityWEd.W0_no_raman, dtype=float),
-                                  c(OpacityNoEd.COSB, dtype=float), c(dDTAU), c(dW0), c(dCOSB),
-                                  c(Opagrid.gauss_wts, dtype=float), ubar1, ang_w, sr, nblocks)
+    out = _thermal_jacobian_full(T, P, c(Opagrid.wno, dtype=float), c(Opagrid.delta_wno, dtype=float),
+                                 c(OpacityNoEd.DTAU, dtype=float), c(OpacityWEd.W0_no_raman, dtype=float),
+                                 c(OpacityNoEd.COSB, dtype=float), c(dDTAU), c(dW0), c(dCOSB),
+                                 c(Opagrid.gauss_wts, dtype=float), ubar1, ang_w, sr, nblocks)
+    return out if return_flux else out[:2]

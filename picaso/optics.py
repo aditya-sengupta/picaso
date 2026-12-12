@@ -1392,10 +1392,30 @@ class RetrieveCKs():
         self.nwno = len(wvno_new)
 
 
+    def _continuum_tables(self, molecules, temps):
+        """
+        Continuum opacity tables keyed 'molecule_temperature', as get_continuum's queries return
+        them. They don't depend on the atmosphere, so each (molecule, temperature) is read from
+        the database once per opacity object and then served from memory.
+        """
+        cache = self.__dict__.setdefault('_continuum_cache', {})
+        temps = sorted(set(temps))
+        missing = [t for t in temps if any(m + '_' + str(t) not in cache for m in molecules)]
+        if missing:
+            cur, conn = self.open_local()
+            cur.execute("""
+                SELECT molecule, temperature, opacity
+                FROM continuum
+                WHERE molecule IN ({})
+                AND temperature IN ({})
+            """.format(','.join(['?'] * len(molecules)), ','.join(['?'] * len(missing))),
+                tuple(molecules) + tuple(missing))
+            for x, y, dat in cur.fetchall():
+                cache[x + '_' + str(y)] = dat
+            conn.close()
+        return cache
+
     def get_continuum(self, atmosphere):
-        #open connection 
-        cur, conn = self.open_local()
-    
         nlayer =atmosphere.c.nlayer
         tlayer =atmosphere.layer['temperature']
         player = atmosphere.layer['pressure']/atmosphere.c.pconv
@@ -1424,46 +1444,9 @@ class RetrieveCKs():
                 tcia_low[i], tcia_high[i] = t+templow,t+temphigh
     
     
-        #if user only runs a single molecule or temperature
-        if len(tcia_low) ==1: 
-            query_temp_low = "AND temperature = ?"
-        else:
-            query_temp_low = "AND temperature IN ({})".format(','.join(['?'] * len(tcia_low)))
-
-        if len(tcia_high) ==1: 
-            query_temp_high=  "AND temperature = ?"
-        else:
-            query_temp_high = "AND temperature IN ({})".format(','.join(['?'] * len(tcia_high)))
-
         cia_mol = list(self.continuum_opa.keys())
-        if len(cia_mol) ==1: 
-            query_mol = "WHERE molecule = ?"
-        else:
-            query_mol = "WHERE molecule IN ({})".format(','.join(['?'] * len(cia_mol)))     
-
-
-        query_params_low = tuple(cia_mol) + tuple(tcia_low)
-        cur.execute("""
-            SELECT molecule, temperature, opacity 
-            FROM continuum 
-            {} 
-            {}
-        """.format(query_mol, query_temp_low), query_params_low)
-    
-        data_low = cur.fetchall()
-        data_low = dict((x+'_'+str(y), dat) for x, y,dat in data_low)
-
-        query_params_high = tuple(cia_mol) + tuple(tcia_high)
-
-        cur.execute("""
-            SELECT molecule, temperature, opacity 
-            FROM continuum 
-            {} 
-            {}
-        """.format(query_mol, query_temp_high), query_params_high)
-
-        data_high = cur.fetchall()
-        data_high = dict((x+'_'+str(y), dat) for x, y,dat in data_high)
+        tables = self._continuum_tables(cia_mol, [float(t) for t in tcia_low] + [float(t) for t in tcia_high])
+        data_low = data_high = tables
         outs = {i:[] for i in self.continuum_opa.keys()}
         for i in self.continuum_opa.keys():
             #y2_array = self.cia_splines[i]
@@ -1492,7 +1475,6 @@ class RetrieveCKs():
                                 ((t_interp)   * np.log(data_high[i+'_'+str(jhigh)])))
                 
                 self.continuum_opa[i][ind,:] = ln_kappa
-        conn.close()
 
     def get_opacities_preweighted(self, atmosphere, exclude_mol=1):
         """

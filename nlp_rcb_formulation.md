@@ -74,12 +74,12 @@ Everything is exact.
 **Reduced space (recommended; `solve_rcb_pressure`, `solve_rce`).** Treat s as the only search variable.
 1. For each s, solve G(y; s) = 0 by Newton's method from the previous solution (`RCBPressureSystem.solve`), with a 0.3 cap on |Δy| per step and a backtracking line search.
 2. To step in s, predict with the path tangent, dy/ds = −(∂G/∂y)⁻¹ ∂G/∂s (`RCBPressureSystem.tangent`), then correct with Newton.
-3. Search for the largest stable s along the path, a grid level at a time:
-   - from an unstable start, walk up until the radiative layers are stable;
-   - at a stable level k, move into layer k only if rₖ₊₁ ≥ 0, otherwise stop at s = ln P[k];
-   - if a fully radiative layer turns superadiabatic inside a layer, bisect there.
+3. Search for the largest stable s along the path by bracketing the RCB level:
+   - start shallow (level 40), where the radiative zone is small and the starting solve is feasible; from an unstable start, move up until the radiative layers are stable;
+   - a level m is good if the path can be followed to it from the deepest good level, its radiative layers are stable, and rₘ₊₁ ≥ 0 (the RCB can enter layer m);
+   - bisect on m between the start and the bottom; with good level lo and bad level lo + 1, stop at s = ln P[lo + 1] if that level is stable, otherwise bisect in s inside layer lo, where a fully radiative layer turns superadiabatic.
 
-   Intermediate levels are solved loosely (|G| < 1e-4). A level is tightened when its deciding quantity is close to zero, and the answer is always solved to the final tolerance.
+   Trial levels are solved loosely (|G| < 1e-4). A level is tightened when its deciding quantity is close to zero, and the answer is always solved to the final tolerance. Temperatures are clipped to PICASO's limit of 5199.9 K. Starting deep (all radiative above the bottom) is avoided: that root can reach 6,600–11,000 K.
 
 **Chemistry and opacities.** `solve_rce` uses `CoupledFluxResidual`, which recomputes chemistry and opacities at every T the solver evaluates. So r, G and the stability tests are self-consistent at every iterate; there is no outer loop.
 - The flux Jacobian includes d(opacity)/dT exactly. It combines forward-mode derivatives of the thermal solver with respect to each layer's dtau, w0 and cosb (`thermal_flux_jacobian_full`) with their T-derivatives from the chemistry and opacity tables (`CoupledFluxResidual.optical_derivatives`). It is computed once per Newton solve and then Broyden-updated.

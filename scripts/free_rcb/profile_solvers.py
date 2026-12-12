@@ -25,7 +25,7 @@ from numba import njit, objmode
 
 from reference_models import load_initial_guess, make_bundle, opacity_ck, adiabat
 from picaso import climate
-from picaso.rcb_nlp import CoupledFluxResidual, solve_rce
+from picaso.rcb_nlp import CoupledFluxResidual, solve_rce, SHALLOW_START
 
 SKIP_PICASO = '--skip-picaso' in sys.argv
 _pos = [a for a in sys.argv[1:] if not a.startswith('--')]
@@ -154,7 +154,7 @@ if not SKIP_PICASO:
 prof = cProfile.Profile()
 t0 = time.perf_counter()
 prof.enable()
-res = solve_rce(make_bundle(tint, grav, P, Tg, n0), opacity_ck, Tg, n0, adiabat, nblocks=4, verbose=False)
+res = solve_rce(make_bundle(tint, grav, P, Tg, n0), opacity_ck, Tg, SHALLOW_START, adiabat, nblocks=4, verbose=False)
 prof.disable()
 wall_n = time.perf_counter() - t0
 gf, ngf = cum(prof, '_get_fluxes')                       # FluxResidual -> compiled get_fluxes

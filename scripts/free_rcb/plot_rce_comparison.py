@@ -27,11 +27,12 @@ def run_new(cache):
         d = np.load(cache)
         return {m: (d[f'T_{m[0]}_{m[1]}'], float(d[f'P_rcb_{m[0]}_{m[1]}']), int(d[f'layer_{m[0]}_{m[1]}']))
                 for m in MODELS}
-    from picaso.rcb_nlp import solve_rce
+    from picaso.rcb_nlp import solve_rce, SHALLOW_START
     out, save = {}, {}
     for tint, grav in MODELS:
         P, Tg, n0 = load_initial_guess(tint, grav)
-        r = solve_rce(make_bundle(tint, grav, P, Tg, n0), opacity_ck, Tg, n0, adiabat, nblocks=4, verbose=False)
+        r = solve_rce(make_bundle(tint, grav, P, Tg, n0), opacity_ck, Tg, SHALLOW_START, adiabat, nblocks=4,
+                      verbose=False)
         out[(tint, grav)] = (r['temperature'], r['P_rcb'], r['rcb_layer'])
         save[f'T_{tint}_{grav}'], save[f'P_rcb_{tint}_{grav}'] = r['temperature'], r['P_rcb']
         save[f'layer_{tint}_{grav}'] = r['rcb_layer']
