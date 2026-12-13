@@ -125,15 +125,12 @@ def _vfall(r, grav, mw_atmos, mfp, visc, t, p, rhop):
 def _dlnv(r, grav, mw_atmos, mfp, visc, t, p, rhop):
     """ln v_fall and its log-derivatives with respect to r, t, mfp, visc (complex step)."""
     h = 1e-20
-    args = [r, mfp, visc, t]
     v = _vfall(r, grav, mw_atmos, mfp, visc, t, p, rhop)
-    out = []
-    for i in range(4):
-        a = [x + 0j for x in args]
-        a[i] = args[i] * (1 + 1j * h)
-        vc = _vfall(a[0], grav, mw_atmos, a[1], a[2], a[3], p, rhop)
-        out.append(np.imag(np.log(vc)) / h)
-    return np.log(v), out          # [dlnv/dlnr, dlnv/dlnmfp, dlnv/dlnvisc, dlnv/dlnt]
+    # the four complex-step perturbations in one evaluation: A[i] perturbs argument i
+    A = np.repeat(np.asarray(np.broadcast_arrays(r, mfp, visc, t), dtype=complex)[None], 4, axis=0)
+    A[np.arange(4), np.arange(4)] *= 1 + 1j * h
+    d = np.imag(np.log(_vfall(A[:, 0], grav, mw_atmos, A[:, 1], A[:, 2], A[:, 3], p, rhop))) / h
+    return np.log(v), list(d)      # [dlnv/dlnr, dlnv/dlnmfp, dlnv/dlnvisc, dlnv/dlnt]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -159,9 +156,9 @@ def _calc_qc_value(S, gas, gas_mw, rho_p, t_sub, p_sub, r_atmos, r_cloud, q_belo
     rlo, rhi = 1.e-8, 1.0
     while True:
         try:
-            rw = optimize.root_scalar(vfall_find_root, bracket=[rlo, rhi], method='brentq',
-                                      args=(grav, mw_atmos, mfp, visc, t_sub, p_sub, rho_p, w_convect,
-                                            False, 0, 0, 0, 0)).root
+            rw = optimize.brentq(vfall_find_root, rlo, rhi,       # as root_scalar's brentq, minus its wrapper
+                                 args=(grav, mw_atmos, mfp, visc, t_sub, p_sub, rho_p, w_convect,
+                                       False, 0, 0, 0, 0))
             break
         except ValueError:
             rhi *= 10
@@ -488,7 +485,7 @@ def kzz_tangent(grav, tidal, flux_net_ir_layer, f_sum, Adiabat, nstr, t_level, p
             below = np.abs(i - (np.abs(z - (z[i] - 2 * scale_h[i]))).argmin())
             s, e = np.maximum(lo, i - above), np.minimum(hi, i + below)
             vals.append(np.mean(kz[s:e])); ders.append(np.mean(dkz[s:e], axis=0))
-        return np.array(vals), np.array(ders).reshape(-1, K)
+        return np.array(vals), np.array(ders).reshape(len(vals), K)
     ku, dku = windows(nstr[0], nstr[1])
     if nstr[3] != 0:
         kz[nstr[0]:nstr[1]] = ku; dkz[nstr[0]:nstr[1]] = dku

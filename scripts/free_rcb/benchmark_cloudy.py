@@ -17,6 +17,7 @@ PICASO's get_fluxes is compiled with cache=False, so every fresh process recompi
 """
 import argparse
 import os
+import re
 import sys
 import time
 import warnings
@@ -86,7 +87,7 @@ def run_picaso(bundle):
             return out
         clim.t_start = t_start
         try:
-            out = bundle.climate(opacity_ck, save_all_profiles=False, verbose=False)
+            out = bundle.climate(opacity_ck, save_all_profiles=False, verbose=True)   # trajectory in the log
         finally:
             clim.t_start = orig
         wall_raw, wall = clock.now()
@@ -97,7 +98,7 @@ def run_picaso(bundle):
                 T_hist=np.array([x[2] for x in trace]))
 
 
-def run_new(bundle, T0, rcb_layer, zones=False):
+def run_new(bundle, T0, rcb_layer, zones=False, two_zones=False, zone_options=None):
     import picaso.rcb_nlp as rn
     trace = []
     with CompileClock() as clock:
@@ -105,12 +106,16 @@ def run_new(bundle, T0, rcb_layer, zones=False):
             trace.append((*clock.now(), np.exp(lnT), s, G))
         rn.RCBPressureSystem.on_iterate = staticmethod(on_iterate)
         clouds = rn.VirgaClouds(bundle, AdiabatBundle)
-        solve = rn.solve_rce_zones if zones else rn.solve_rce
-        out = solve(bundle, opacity_ck, T0, rcb_layer, cd.adiabat, verbose=True, clouds=clouds)
+        if zones:
+            out = rn.solve_rce_zones(bundle, opacity_ck, T0, rcb_layer, cd.adiabat, verbose=True, clouds=clouds,
+                                     **(zone_options or {}))
+        else:
+            out = rn.solve_rce(bundle, opacity_ck, T0, rcb_layer, cd.adiabat, verbose=True, clouds=clouds,
+                               two_zones=two_zones)
         wall_raw, wall = clock.now()
-    extra = (dict(nstr=np.array(out['nstr']), rcb_layer=int(out['rcb_layer'])) if zones else
+    extra = (dict(nstr=np.array(out['nstr']), rcb_layer=int(out['rcb_layer'])) if zones or two_zones else
              dict(rcb_layer=int(out['rcb_layer'] if out['f'] == 0 else out['rcb_layer'] + 1), P_rcb=out['P_rcb']))
-    if not zones:
+    if not (zones or two_zones):
         extra['nstr'] = np.array([0, extra['rcb_layer'], len(T0) - 2, 0, 0, 0])
     return dict(T=out['temperature'], wall=wall, wall_raw=wall_raw, converged=int(out['converged']), **extra,
                 jacobians=out['jacobians'], cloud_updates=out['cloud_updates'],
@@ -120,10 +125,41 @@ def run_new(bundle, T0, rcb_layer, zones=False):
                 s_hist=np.array([x[3] for x in trace]), G_hist=np.array([x[4] for x in trace]))
 
 
-LABELS = dict(new='new solver (limited Newton)', zones='new solver, PICASO zone search')
+def cloudless_start(model):
+    """
+    Our own cloudless RCE solution at the model's Teff and g (solve_rce, two-zone search, no
+    clouds), started from Diamondback's cloudless profile and RCB. Cached in OUT as
+    t<teff>g<grav>_cloudless.npz. Returns (T, rcb_layer).
+    """
+    import picaso.rcb_nlp as rn
+    teff, grav = re.match(r't(\d+)g(\d+)', model).groups()
+    path = os.path.join(OUT, f't{teff}g{grav}_cloudless.npz')
+    if os.path.exists(path):
+        z = np.load(path)
+        print(f'cloudless start: our cloudless solution from {path} (RCB layer {int(z["rcb_layer"])})', flush=True)
+        return z['T'], int(z['rcb_layer'])
+    nc = f't{teff}g{grav}nc_m0.0_co1.0'
+    db_rcb = cd.egp_rcb_layer(cd.egp_zones(nc))
+    _, Tnc = cd.load_pt(nc)
+    bundle, P, _ = setup(model, db_rcb, T0=Tnc)
+    bundle.inputs['clouds']['profile'] = bundle.inputs['clouds']['wavenumber'] = None
+    print(f'cloudless start: solving the cloudless problem from Diamondback {nc} (RCB layer {db_rcb})', flush=True)
+    with CompileClock() as clock:
+        out = rn.solve_rce(bundle, opacity_ck, Tnc, db_rcb, cd.adiabat, verbose=True, two_zones=True)
+        wall = clock.now()[1]
+    if not out['converged']:
+        raise RuntimeError('the cloudless solve did not converge')
+    rcb = int(out['rcb_layer'])
+    np.savez(path, T=out['temperature'], P=P, rcb_layer=rcb, nstr=np.array(out['nstr']), wall=wall)
+    print(f'cloudless start: solved in {wall:.1f} s, zones {out["nstr"]}, saved to {path}', flush=True)
+    return out['temperature'], rcb
 
 
-def animate(models, other='new', name='cloudy_benchmark', speed=5.0, fps=10):
+LABELS = dict(new='new solver (limited Newton)', zones='new solver, PICASO zone search',
+              two='new solver, two-zone bracket')
+
+
+def animate(models, other='new', name='cloudy_benchmark', speed=5.0, fps=10, start='f'):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -134,7 +170,9 @@ def animate(models, other='new', name='cloudy_benchmark', speed=5.0, fps=10):
     except ImportError:
         pass
     PIC, NEW, DB = '#2563eb', '#1f2937', '#c2410c'
-    runs = {m: {s: np.load(os.path.join(OUT, f'{m}_{s}.npz'), allow_pickle=True) for s in ('picaso', other)}
+    tag = {'nc': '_nc', 'f': '', 'cloudless': '_cl'}[start]
+    start_label = {'nc': 'cloudless Diamondback', 'f': 'Diamondback', 'cloudless': 'our cloudless solution'}[start]
+    runs = {m: {s: np.load(os.path.join(OUT, f'{m}_{s}{tag}.npz'), allow_pickle=True) for s in ('picaso', other)}
             for m in models}
     t_end = max(float(r[s]['wall']) for r in runs.values() for s in r)
     fig, axs = plt.subplots(2, len(models), figsize=(4.6 * len(models), 8), layout='constrained',
@@ -145,7 +183,7 @@ def animate(models, other='new', name='cloudy_benchmark', speed=5.0, fps=10):
         a, b = runs[m]['picaso'], runs[m][other]
         P = a['P']
         ax = axs[0, j]
-        ax.semilogy(a['T_db'], P, color=DB, ls='--', lw=1.0, label='Diamondback (start)')
+        ax.semilogy(a['T_db'], P, color=DB, ls='--', lw=1.0, label=f'{start_label} (start)')
         ax.semilogy(a['T'], P, color=PIC, lw=0.8, alpha=0.3)
         ax.semilogy(b['T'], P, color=NEW, lw=0.8, alpha=0.3)
         lp, = ax.semilogy(a['T_db'], P, color=PIC, lw=2.0, label='PICASO climate()')
@@ -184,7 +222,7 @@ def animate(models, other='new', name='cloudy_benchmark', speed=5.0, fps=10):
                 curve.set_data(d['t'][:n], np.maximum(err, 1e-10))
             tp.set_text(f"PICASO {'done' if t >= float(a['wall']) else 'running'} ({float(a['wall']):.0f} s)\n"
                         f"{other:<7}{'done' if t >= float(b['wall']) else 'running'} ({float(b['wall']):.0f} s)")
-        title.set_text(f'self-consistent virga clouds, warm start from Diamondback: wall time {t:5.1f} s '
+        title.set_text(f'self-consistent virga clouds, start from {start_label}: wall time {t:5.1f} s '
                        f'(shown at {speed:g}x)')
         return []
     n_frames = int(np.ceil(t_end * fps / speed)) + 2 * fps
@@ -217,10 +255,16 @@ def report(model, solver, P, res, ev):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--model')
-    ap.add_argument('--solver', choices=['picaso', 'new', 'zones'])
+    ap.add_argument('--solver', choices=['picaso', 'new', 'zones', 'two'])
+    ap.add_argument('--quirks', action='store_true',
+                    help="zones solver: find_strat's stale adiabat and empty zone opening (saved as zones_quirks)")
     ap.add_argument('--other', default='new', help='animation: the solver shown against PICASO')
     ap.add_argument('--name', default='cloudy_benchmark', help='animation: output name')
     ap.add_argument('--animate', nargs='+')
+    ap.add_argument('--start', default='cloudless', choices=['cloudless', 'f', 'nc'],
+                    help="start from our own cloudless solution at the same Teff and g (cloudless, the "
+                         "default), the model's own Diamondback profile (f) or Diamondback's cloudless "
+                         "one (nc), with that profile's RCB layer")
     ap.add_argument('--reevaluate', action='store_true',
                     help='recompute the residual check of a saved --model/--solver result, without solving')
     ap.add_argument('--start-level', type=int, default=None,
@@ -228,11 +272,24 @@ def main():
     args = ap.parse_args()
     os.makedirs(OUT, exist_ok=True)
     if args.animate:
-        return animate(args.animate, other=args.other, name=args.name)
+        return animate(args.animate, other=args.other, name=args.name, start=args.start)
     stem = f'{args.model}_m0.0_co1.0'
-    db_rcb = cd.egp_rcb_layer(cd.egp_zones(stem))
-    bundle, P, T_db = setup(args.model, db_rcb)
-    path = os.path.join(OUT, f'{args.model}_{args.solver}.npz')
+    if args.start == 'cloudless':
+        T_cl, db_rcb = cloudless_start(args.model)
+        bundle, P, T_db = setup(args.model, db_rcb, T0=T_cl)
+    elif args.start == 'nc':
+        teff, grav = re.match(r't(\d+)g(\d+)', args.model).groups()
+        nc = f't{teff}g{grav}nc_m0.0_co1.0'
+        db_rcb = cd.egp_rcb_layer(cd.egp_zones(nc))
+        P_f, _ = cd.load_pt(stem)
+        Pnc, Tnc = cd.load_pt(nc)
+        assert np.allclose(Pnc, P_f), 'cloudless and cloudy grids differ'
+        bundle, P, T_db = setup(args.model, db_rcb, T0=Tnc)
+    else:
+        db_rcb = cd.egp_rcb_layer(cd.egp_zones(stem))
+        bundle, P, T_db = setup(args.model, db_rcb)
+    tag = {'nc': '_nc', 'f': '', 'cloudless': '_cl'}[args.start]
+    path = os.path.join(OUT, f'{args.model}_{args.solver}{"_quirks" if args.quirks else ""}{tag}.npz')
     if args.reevaluate:
         old = dict(np.load(path, allow_pickle=True))
         ev = evaluate(bundle, old['T'], P, old['nstr'])
@@ -240,11 +297,15 @@ def main():
         old.update(ev)
         np.savez(path, **old)
         return
-    print(f'{args.model}: {args.solver}, warm start from Diamondback T and RCB layer {db_rcb}', flush=True)
+    start_name = {'nc': 'Diamondback cloudless', 'f': 'Diamondback', 'cloudless': 'our cloudless solution'}[args.start]
+    print(f'{args.model}: {args.solver}, start from {start_name}: T and RCB layer {db_rcb}; '
+          f'saving to {path}', flush=True)
     start = db_rcb if args.start_level is None else args.start_level
     if args.solver != 'picaso':
         print(f'{args.solver} solver: starts from level {start}', flush=True)
-    res = run_picaso(bundle) if args.solver == 'picaso' else run_new(bundle, T_db, start, args.solver == 'zones')
+    res = (run_picaso(bundle) if args.solver == 'picaso' else
+           run_new(bundle, T_db, start, args.solver == 'zones', args.solver == 'two',
+                   dict(stale_adiabat=True, open_empty=True) if args.quirks else None))
     print(f"RESULT {args.model} {args.solver}: converged {res['converged']}, wall {res['wall']:.1f} s "
           f"excluding numba compilation ({res['wall_raw']:.1f} s raw), "
           f"RCB layer {res['rcb_layer']}, {len(res['t'])} recorded iterates", flush=True)

@@ -29,10 +29,13 @@ from reference_models import make_bundle, opacity_ck, AdiabatBundle   # noqa: E4
 FIG = os.path.join(HERE, '..', '..', 'figures', 'cloudy')
 
 
-def setup(model, rcb_layer):
+def setup(model, rcb_layer, T0=None):
+    """The cloudy bundle on the model's own P grid, started from T0 (default its Diamondback T)."""
     m = re.match(r't(\d+)g(\d+)f(\d+)', model)
     teff, grav, fsed = int(m[1]), int(m[2]), int(m[3])
     P, T_db = cd.load_pt(f'{model}_m0.0_co1.0')
+    if T0 is not None:
+        T_db = np.asarray(T0, dtype=float)
     fast_virga.install()
     bundle = make_bundle(teff, grav, P, T_db.copy(), rcb_layer)
     bundle.virga(condensates=cd.CONDENSATES, directory=cd.VIRGA_DIR, fsed=fsed, mh=1, verbose=False)
