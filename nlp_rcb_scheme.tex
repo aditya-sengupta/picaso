@@ -1,0 +1,337 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,bm}
+\usepackage{booktabs}
+\usepackage[hidelinks]{hyperref}
+
+\newcommand{\dd}{\mathrm{d}}
+\newcommand{\nad}{\nabla_{\mathrm{ad}}}
+\newcommand{\Tmax}{T_{\max}}
+
+\title{A continuous-RCB Newton scheme for radiative--convective equilibrium\\
+with self-consistent clouds and irradiation}
+\author{Numerical scheme of \texttt{picaso/rcb\_nlp.py}}
+\date{}
+
+\begin{document}
+\maketitle
+
+\noindent This note describes only the numerical scheme. Benchmarks and results are in
+\texttt{nlp\_rcb\_clouds.md} and \texttt{nlp\_rcb\_speed\_irradiation.md}.
+
+%======================================================================
+\section{Discretization and residual}
+
+The atmosphere has $N$ levels at fixed pressures $P_0<\dots<P_{N-1}$ and $N-1$ layers; layer $i$
+lies between levels $i$ and $i+1$. The unknowns are $x=\ln T\in\mathbb{R}^N$ at the levels.
+
+\paragraph{Flux residual.} With PICASO's two-stream (Toon) fluxes, the net flux is
+\begin{equation}
+  F_{\rm net} = f_{\rm IR}\,F_{\rm IR}(T) + f_{\rm vis}\,F_{\rm vis}(T) + F_{\rm tidal},
+\end{equation}
+where $f_{\rm IR}$ and $f_{\rm vis}$ are PICASO's \texttt{rfaci} and \texttt{rfacv}, and
+$F_{\rm tidal}$ carries the internal heat flux, $|F_{\rm tidal}|=\sigma T_{\rm int}^4$. The
+normalized residual has one entry at the top level and one at each layer midpoint:
+\begin{equation}
+  r_0 = \frac{F_{\rm net}(P_0)}{\sigma T_{\rm int}^4},\qquad
+  r_{i+1} = \frac{F_{\rm net}(\bar P_i)}{\sigma T_{\rm int}^4},\quad i=0,\dots,N-2 .
+\end{equation}
+$F_{\rm IR}$ and $F_{\rm vis}$ depend on $T$ both directly (the Planck function) and through the
+optical properties: chemistry, gas opacities and the cloud, all evaluated at $T$.
+
+\paragraph{Adiabat.} For layer $i$, $\nabla_i = \ln(T_{i+1}/T_i)/\ln(P_{i+1}/P_i)$, and
+$\nad{}_{,i}=\nad(T_i,\sqrt{P_iP_{i+1}})$, as PICASO's \texttt{profile} builds convective layers.
+
+%======================================================================
+\section{The RCB as a continuous unknown}
+
+\subsection{One convective zone}
+For an RCB at log-pressure $s=\ln P_b$, the radiative fraction of layer $i$ is
+\begin{equation}
+  \phi_i(s) = \operatorname{clip}\!\left(\frac{s-\ln P_i}{\ln P_{i+1}-\ln P_i},\,0,\,1\right),
+\end{equation}
+which is piecewise linear in $s$. The square system is
+\begin{equation}
+  G_0 = r_0,\qquad G_{i+1} = \phi_i(s)\,r_{i+1} + \bigl(1-\phi_i(s)\bigr)\bigl(\nabla_i-\nad{}_{,i}\bigr).
+  \label{eq:G}
+\end{equation}
+A fully radiative layer balances flux, and a fully convective one follows the local adiabat.
+At $s=\ln P_m$, the roots are exactly the fixed-RCB roots that PICASO's \texttt{t\_start} finds
+with \texttt{nstr[1]}$=m$.
+
+Inside the layer holding the RCB, $G=0$ gives $\nabla-\nad=-\phi\,r/(1-\phi)$. That layer is
+therefore stable against convection exactly when $r\ge0$, which is what lets $s$ sit inside a
+layer.
+
+\subsection{Two convective zones}
+Three boundaries $s_1\le s_2\le s_3$ define a radiative window $(s_2,s_3)$ between two convective
+zones:
+\begin{equation}
+  \phi_i = \phi_i(s_1) + \phi_i(s_3) - \phi_i(s_2).
+\end{equation}
+The layers are radiative above $s_1$, convective on $(s_1,s_2)$, radiative on $(s_2,s_3)$ and
+convective below $s_3$. With $s_2=s_3$ this reduces exactly to the one-zone system. In each
+continuation only one boundary is free; it plays the role of $s$ in what follows.
+
+\subsection{Consistency}
+A solution is \emph{consistent} when:
+\begin{itemize}
+  \item every (partly) radiative layer is stable, $\nabla_i\le\nad{}_{,i}$;
+  \item every convective layer carries a positive convective flux, $r_{i+1}\le0$.
+\end{itemize}
+The RCB search looks for a consistent root.
+
+%======================================================================
+\section{Path following in \texorpdfstring{$s$}{s}}
+
+For fixed $s$, $G(x;s)=0$ is solved by Newton (\S\ref{sec:newton}). The solution curve $x(s)$ is
+followed by a tangent predictor and a Newton corrector:
+\begin{equation}
+  x^{\rm pred} = \operatorname{clip}\!\Bigl(x + \Delta s\,\frac{\dd x}{\dd s}\Bigr),\qquad
+  \frac{\dd x}{\dd s} = -\Bigl(\frac{\partial G}{\partial x}\Bigr)^{-1}\frac{\partial G}{\partial s},
+\end{equation}
+with $\partial G_{i+1}/\partial s = \phi_i'(s)\bigl(r_{i+1}-(\nabla_i-\nad{}_{,i})\bigr)$. If
+the corrector fails, $\Delta s$ is halved. Iterates are clipped to
+$[T_{\min},\Tmax]$, where $T_{\min}$ is the opacity grid's lowest temperature and
+$\Tmax=5199.9$\,K.
+
+\subsection{Bracketing the RCB (one zone)}
+\begin{enumerate}
+  \item \emph{Start.} Begin at a shallow grid level ($m_0=40$). If Newton fails there, move the
+  start $4$ levels deeper until it converges; if the radiative layers are unstable, move up.
+  \item \emph{Good levels.} A level $m$ is \emph{good} if:
+  \begin{itemize}
+    \item the curve can be followed to $s=\ln P_m$ from the deepest good level so far;
+    \item every radiative layer is stable;
+    \item $r_{m+1}\ge 0$, so the RCB can enter layer $m$.
+  \end{itemize}
+  If continuation to a level fails, that level is also solved directly from the start profile:
+  the curve can cross a jump that continuation cannot follow. A trial that raises an arithmetic
+  error is a failed solve.
+  \item \emph{Bisection.} Bisect on $m$ between the start and the deepest level. Trial levels are
+  solved to $|G|<10^{-4}$. A level is re-solved to the final tolerance when the quantity that
+  decides it is within a margin of zero.
+  \item \emph{Refinement.} With good level $\ell$ and bad level $\ell+1$: if $\ell+1$ is stable,
+  the RCB is $s=\ln P_{\ell+1}$. Otherwise bisect in $s$ inside layer $\ell$ for the point where
+  the radiative layers just stay stable. The returned point is always solved to the final
+  tolerance.
+\end{enumerate}
+
+\subsection{Two zones}
+\begin{enumerate}
+  \item Solve the one-zone problem for $s_1$. If no convective layer has $r>0$, the answer is
+  one zone.
+  \item \emph{Deep check.} The bracket assumes ``good'' changes once with depth, which a cloud can
+  break: a level can be good above the cloud, bad inside it, and good again below it.
+  \begin{itemize}
+    \item Walk down from $s_1$ in steps of 8 levels, then bisect, for the shallowest level below
+    which no convective layer has $r>0$. The tangent predictor is capped at
+    $|\Delta x|\le0.2$ per level.
+    \item If that level's radiative zone is stable, re-run the bracket from there.
+    \item A consistent re-run answer is final: one zone, below the cloud.
+  \end{itemize}
+  \item \emph{Window.} Otherwise make the convective layer with the largest $r$ radiative (a
+  one-layer window, $s_2<s_3$).
+  \item \emph{Window edges.} Bracket $s_3$ (deeper) and $s_2$ (shallower) in turn with the same
+  good/bad rule, until neither changes layer. The edges are coupled, so each answers only for the
+  radiative layers on its own side of the window's middle, and each can move back if its own
+  layers go unstable.
+  \item \emph{Deepen $s_1$.} Once, with the window in place, move $s_1$ deeper as far as it stays
+  good.
+  \item \emph{Collapse.} A window that closes returns the one-zone answer. If $s_2$ reaches
+  $s_1$, the answer is one zone at $s_3$.
+\end{enumerate}
+
+%======================================================================
+\section{Newton at fixed \texorpdfstring{$s$}{s}}\label{sec:newton}
+
+\subsection{Cloud-free: Newton--Broyden with backtracking}
+\begin{itemize}
+  \item The step is capped at $\max|\Delta x|\le0.3$, with backtracking on $\max|G|$.
+  \item After the first exact Jacobian, $J$ is updated by the ``good'' Broyden rule,
+  $J\leftarrow J+(\Delta G-J\Delta x)\Delta x^\top/\Delta x^\top\Delta x$.
+  \item If the line search fails with an updated $J$, the exact Jacobian is recomputed and the
+  step retried.
+\end{itemize}
+
+\subsection{Cloudy: limited Newton}
+The virga cloud is discontinuous in $T$: condensation switches on where $T$ crosses a
+condensation curve, and $K_{zz}$'s flux-ratio clamps switch mixing by large factors. A line
+search on such a residual stalls, and plain step clipping makes the Jacobian inconsistent with
+the step. The scheme instead borrows \emph{device-input limiting} from circuit simulation (SPICE
+\texttt{pnjlim}).
+
+The ``device'' is the flux residual $r$, with its chemistry, opacities and cloud, evaluated at an
+input $v$ of level temperatures; $v=h(x)=e^x$ when unlimited. Iteration $k$ does the following.
+\begin{enumerate}
+  \item \emph{Limit} each level's input in $\ln T$ relative to the previous input. With
+  $d=x_{k,i}-\ln v_{k-1,i}$:
+  \begin{equation}
+    \ln v_{k,i} = \ln v_{k-1,i} +
+    \begin{cases} d, & |d|\le\delta_i,\\
+      \operatorname{sign}(d)\,\delta_i\bigl(1+\ln(|d|/\delta_i)\bigr), & |d|>\delta_i .\end{cases}
+  \end{equation}
+  This is continuous and monotone.
+  \item \emph{Evaluate} $r(v_k)$ and $J_v=\partial r/\partial T$ at $v_k$ (\S\ref{sec:jac}), with
+  the cloud exact at $v_k$.
+  \item \emph{Correct} to first order back to the iterate:
+  \begin{equation}
+    r^{\rm corr} = r(v_k) + J_v\bigl(h(x_k)-v_k\bigr),\qquad
+    \frac{\partial r^{\rm corr}}{\partial x} = J_v\,\operatorname{diag}(e^{x_k}).
+  \end{equation}
+  The adiabat rows of \eqref{eq:G} are evaluated at $x_k$ itself.
+  \item \emph{Step} with full Newton, $x_{k+1}=x_k-(\partial G/\partial x)^{-1}G$, without a line
+  search.
+\end{enumerate}
+The solve converges only when $\max|G|<\text{tol}$ \emph{and} limiting is inactive
+($v_k=h(x_k)$); there $r^{\rm corr}=r$. All the nonlinearity sits in the device, so this is
+Newton started from the limited point, not a damped step.
+
+\paragraph{Jacobian reuse.} While limiting is inactive and the last step cut $\max|G|$ by at least
+a factor of 4, $J_v$ is reused with a good-Broyden update instead of being recomputed.
+Convergence is always judged on the exact residual.
+
+\paragraph{Per-level limits.} Each level starts with $\delta_i=0.1$.
+\begin{itemize}
+  \item When level $i$'s move reverses direction, $\delta_i\leftarrow\delta_i/2$.
+  \item Otherwise $\delta_i\leftarrow\min(1.5\,\delta_i,\,0.1)$.
+\end{itemize}
+A level oscillating across a jump has its input pinned ever more tightly, while the rest of the
+profile keeps full Newton steps.
+
+\paragraph{Stopping rules.}
+\begin{itemize}
+  \item \emph{Period-2 cycle (freeze).} Let a level's last three input moves be $a,b,c$ and the
+  last three residual norms $m_{k-2},m_{k-1},m_k$. The level is frozen when all of these hold:
+  \begin{itemize}
+    \item the moves reverse twice: $ab<0$ and $bc<0$;
+    \item the input returns where it was: $|b+c|\le0.2|c|$;
+    \item the amplitude is steady and small: $0.25|a|<|c|<10^{-2}$;
+    \item the residual repeats: $|m_k-m_{k-2}|\le0.1\,m_k$, with $m_k<3\times10^{-2}$.
+  \end{itemize}
+  A frozen level's input is held fixed for the rest of the solve.
+  \item \emph{Discontinuity.} If $\max|G|<\text{tol}$ while limiting is active only on frozen
+  levels, or on levels with $\delta_i<10^{-6}$, then the root lies on a jump of $r$.
+  \begin{itemize}
+    \item The solve stops and returns $x=\ln v$.
+    \item It reports $\max|G|$ evaluated exactly at both $v$ and $h(x)$.
+    \item The RCB search treats that level as bad.
+  \end{itemize}
+  \item \emph{Pinned.} The step is clipped at the $T$ bounds and $\max|G|$ has been flat to
+  $10^{-3}$ for 2 iterations: an infeasible trial.
+  \item \emph{Stalled.} $\max|G|$ has been flat for 4 iterations, or has not halved in 12.
+\end{itemize}
+
+%======================================================================
+\section{The Jacobian}\label{sec:jac}
+
+\subsection{Thermal fluxes}
+$\partial F_{\rm IR}/\partial T$ is computed exactly by a fused kernel
+(\texttt{flux\_jacobian.py}). It differentiates PICASO's two-stream solve with respect to five
+primitives per layer: $\Delta\tau$, $\omega_0$, $g$, and the Planck function at the layer's top
+and bottom. The derivatives are propagated through the tridiagonal and angle sweeps. The kernel
+returns the fluxes as well.
+
+\subsection{Gas optical properties}
+Chemistry and gas opacity are local: layer $i$ depends on $T_i$ and $T_{i+1}$. Their
+$T$-derivatives come from central differences over two colourings of the levels (even and odd),
+so the whole column costs 4 opacity evaluations. Two pieces are recorded: the derivatives of
+$\Delta\tau$, $\omega_0^{\rm no\,raman}$ and $g$ (thermal), and the Raman-weighted $\omega_0$
+(starlight).
+
+\subsection{Cloud}
+The cloud's optical depth, single-scattering albedo and asymmetry in a layer depend on $T$
+everywhere below it, through the condensate march, sedimentation and $K_{zz}$ (including
+$K_{zz}$'s dependence on the convective flux).
+
+\paragraph{The cloud tangent.} A compiled tangent of virga's march (\texttt{virga\_tangent.py})
+gives the derivatives of each condensate's particle radius $r_g$ and number column $n\,\dd z$
+with respect to every level's $T$. These are written in a low-rank form,
+\begin{equation}
+  E_{q,i,j} = \sum_m \mathrm{basis}_{i,m,q}(\lambda)\,\mathrm{coef}_{i,m,j},
+  \qquad q\in\{\tau_c,\omega_c,g_c\},
+\end{equation}
+where $i$ is the layer, $m$ indexes (condensate, $r_g$ or $n\,\dd z$) and $j$ the level.
+Clipped cloud values (for example $\omega_c$ at $1-10^{-6}$) are masked to zero response.
+
+\paragraph{Mixing.} The cloud derivatives are mixed with the gas ones exactly as PICASO's
+\texttt{compute\_opacity} mixes the properties:
+\begin{equation}
+  \delta\Delta\tau = \delta\tau_{\rm gas}+\delta\tau_c,\qquad
+  \delta\omega_0 = \frac{\omega_c\,\delta\tau_c+\tau_c\,\delta\omega_c-\omega_0\,\delta\Delta\tau
+  + \delta\tau_{\rm sca}}{\Delta\tau},\qquad
+  \delta g = \delta g_c ,
+\end{equation}
+where $\tau_{\rm sca}=\omega_0^{\rm clear}\Delta\tau^{\rm clear}$ is the clear sky's scattering
+optical depth.
+The dense cloud part is contracted with the primitive derivatives inside the thermal kernel, so
+it is touched once per wavenumber and Gauss point.
+
+\subsection{Starlight}
+$F_{\rm vis}$ has no direct $T$-dependence (no Planck term); it depends on $T$ only through the
+optical properties. Each opacity state stores the clear-sky gas quantities
+\[
+  D_0=\tau_{\rm gas}+\tau_{\rm ray},\qquad R=0.99999\,\tau_{\rm ray},\qquad S=\varrho\,\tau_{\rm ray}
+\]
+($\varrho$ the Raman factor), recovered from the clear state's $\Delta\tau$,
+$\omega_0^{\rm no\,raman}$ and $\omega_0$, together with the cloud's $(\tau_c,\omega_c,g_c)$.
+
+\paragraph{Rebuilding the optics.} From these, \texttt{compute\_opacity}'s fields are rebuilt
+exactly:
+\begin{align}
+  \Delta\tau &= D_0+\tau_c, \qquad \omega_0=\frac{S+\omega_c\tau_c}{\Delta\tau},\qquad g=g_c,\\
+  f_{\rm cld} &= \frac{\omega_c\tau_c}{\omega_c\tau_c+\tau_{\rm ray}},\qquad
+  f_{\rm ray}=\frac{\tau_{\rm ray}}{\tau_{\rm ray}+\omega_c\tau_c},\qquad
+  \overline{\cos^2}=\tfrac12 f_{\rm ray}.
+\end{align}
+The delta-Eddington scaling ($f=g^2$) then gives
+\begin{equation}
+  \omega_0'=\frac{\omega_0(1-f)}{1-\omega_0f},\qquad g'=\frac{g-f}{1-f},\qquad
+  \Delta\tau'=\Delta\tau(1-\omega_0f),
+\end{equation}
+and the cumulative optical depths follow. Running PICASO's reflected-light solve
+(\texttt{get\_reflected\_1d}, $\bar\mu_0=\bar\mu_1=\tfrac12$, per correlated-$k$ Gauss point)
+on these fields reproduces PICASO's own $F_{\rm vis}$ to machine precision.
+
+\paragraph{Differencing.} Let $\partial_k$ denote the derivative with respect to $T_k$. For each
+level $k$:
+\begin{itemize}
+  \item the gas quantities move along their local derivatives (layers $k-1$ and $k$);
+  \item the cloud moves along $E_{\cdot,\cdot,k}$, with $\tau_c$ kept non-negative;
+  \item $F_{\rm vis}$ is forward-differenced at step $h=10^{-4}T_k$.
+\end{itemize}
+Levels whose perturbed layers receive no starlight are skipped. The contribution
+\[
+  \frac{f_{\rm vis}}{\sigma T_{\rm int}^4}\,\partial_k F_{\rm vis}
+\]
+is added to the thermal Jacobian, for both cloudy and cloud-free irradiated models.
+
+Between opacity states, $F_{\rm vis}$ is held fixed, as \texttt{t\_start} does. A new state is
+computed at every limited-Newton device evaluation, so the converged residual is exact.
+
+%======================================================================
+\section{Parameters}
+
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+symbol & value & role \\
+\midrule
+$\Tmax$ & 5199.9 K & upper bound on iterates \\
+$m_0$ & 40 & starting level of the RCB search \\
+--- & 4 levels & start moves down when Newton fails there \\
+--- & $10^{-4}$ & $|G|$ tolerance for trial levels \\
+--- & 0.3 & step cap in $\ln T$, cloud-free Newton \\
+--- & 0.2 & deep-check predictor cap in $\ln T$ \\
+$\delta_{\max}$ & 0.1 & initial and maximum per-level limit \\
+--- & 0.5, 1.5 & limit shrink on reversal, growth otherwise \\
+--- & $10^{-6}$ & floor for the discontinuity stop \\
+--- & 0.25, 0.2, 0.1, $10^{-2}$, $3\times10^{-2}$ & cycle test (ratio, return, repeat, amplitude, $\max|G|$) \\
+--- & 2, 4, 12 & pinned, flat and no-halving stops (iterations) \\
+--- & $10^{-3}$ & relative flatness of $\max|G|$ \\
+$h/T_k$ & $10^{-4}$ & starlight forward-difference step \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\end{document}
