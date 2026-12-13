@@ -273,7 +273,7 @@ def animate_rcb(models, name, speed=10.0, fps=10, start='cloudless'):
             raise SystemExit(f'{m}: rerun with the current benchmark_cloudy.py (no RCB/limiter history saved)')
     t_end = max(float(r[k]['wall']) for r in runs.values() for k in r)
     nm = len(models)
-    fig, axs = plt.subplots(4, nm, figsize=(4.3 * nm, 11.5), layout='constrained', sharex='row',
+    fig, axs = plt.subplots(4, nm, figsize=(4.3 * nm, 11.5), layout='constrained',
                             gridspec_kw=dict(height_ratios=[1.7, 1.15, 0.45, 0.9]))
     axs = axs.reshape(4, nm)
     state = []
@@ -293,7 +293,9 @@ def animate_rcb(models, name, speed=10.0, fps=10, start='cloudless'):
         rp = ax.axhline(np.nan, color=PIC, lw=0.8, ls=':')
         rn_ = ax.axhline(np.nan, color=NEW, lw=0.8, ls=':')
         ax.set_ylim(P[-1], P[0])
-        ax.set_xlim(min(a['T'].min(), b['T'].min()) * 0.85, max(a['T'].max(), b['T'].max()) * 1.05)
+        lo = min(a['T'].min(), b['T'].min(), a['T_db'].min(), np.min(a['T_hist']), np.min(b['T_hist']))
+        hi = max(a['T'].max(), b['T'].max(), a['T_db'].max())
+        ax.set_xlim(max(lo, 0.5 * a['T'].min()) * 0.95, hi * 1.03)
         ax.set_xlabel('T (K)')
         ax.set_title(m, loc='left', fontsize=10)
         if j == 0:
@@ -313,7 +315,7 @@ def animate_rcb(models, name, speed=10.0, fps=10, start='cloudless'):
         ax.fill_between([], [], [], color=NEW, alpha=0.18, label='new: radiative window')
         if j == 0:
             ax.set_ylabel('RCB pressure (bar)')
-            ax.legend(fontsize=6.5, frameon=False, loc='lower right', ncol=1)
+            ax.legend(fontsize=6.5, frameon=False, loc='upper right', ncol=1)
         ax.set_xlim(0, t_end * 1.02)
         # (3) limiting
         ax3 = axs[2, j]

@@ -33,6 +33,12 @@ TRIAL_FACTOR = 1.0
 # r it has just evaluated) while limiting is inactive and the last step cut max|G| by at least
 # 1/REUSE_RATIO; otherwise it evaluates it afresh. Convergence is judged on the exact residual.
 REUSE_RATIO = 0.25
+# The starlight's T-derivative (VisibleJacobian): forward differences of the visible fluxes at a
+# step of VIS_REL_STEP T_k; levels whose layers get less than VIS_SKIP of the top's starlight are
+# skipped. VISIBLE_JACOBIAN = False leaves the starlight out of the Jacobian (held fixed).
+VIS_REL_STEP = 1e-4
+VIS_SKIP = 1e-10
+VISIBLE_JACOBIAN = os.environ.get('RCB_VISIBLE_JACOBIAN', '1') == '1'
 # The cloud tangent's Kzz part includes Kzz's dependence on the clear-sky convective flux, which
 # costs a whole clear-sky flux Jacobian per cloud tangent; False leaves that term out (the
 # Jacobian is then approximate; convergence is still judged on the exact residual).
@@ -1066,6 +1072,7 @@ class VirgaClouds:
         # no pandas) or 'virga' itself
         self.engine = engine
         self.aux = None                     # (clear FluxResidual, Fmid, Ftop, mmw) at the latest exact update
+        self.n_visible = 0                  # visible-flux evaluations (with a star)
         # anchor: the latest exact cloud (its T, the clear-sky residual and Kzz there). tangent:
         # the cloud's first-order response to T (virga_tangent), computed at an anchor by the
         # Jacobian; it may be older than the anchor. model() continues the anchor's cloud to
@@ -1122,10 +1129,12 @@ class VirgaClouds:
         A FluxResidual with the cloud added to the clear-sky opacities, as optics.compute_opacity
         adds it: DTAU = DTAU_gas+ray + tau_c, W0_no_raman = (0.99999 TAURAY + w_c tau_c)/DTAU,
         COSB = g_c. Only the thermal fields are replaced (the thermal residual and the fused
-        kernels read nothing else), so it is for thermal-only, non-patchy residuals.
+        kernels read nothing else). With a star (compute_reflected), the visible fluxes are not
+        computed from these fields: the caller sets them (visible()), and they are then held
+        fixed for this residual, as t_start holds them. No patchy clouds.
         """
-        if clear.compute_reflected or clear.do_holes:
-            raise NotImplementedError("VirgaClouds: thermal-only, no patchy clouds")
+        if clear.do_holes:
+            raise NotImplementedError("VirgaClouds: no patchy clouds")
         rg = self.on_grid(cld, clear.Opagrid.wno)
         tau = rg(cld['opd_per_layer'])[..., None]
         w = rg(cld['single_scattering'])[..., None]
@@ -1140,6 +1149,26 @@ class VirgaClouds:
                           holes=clear.holes, fhole=clear.fhole)
         fr.thermal_only = True
         return fr
+
+    def visible(self, bundle, opacityclass, T, cld):
+        """
+        The visible net fluxes (levels, midpoints) at T with the cloud cld, from PICASO's own
+        cloudy opacities (the cloud attached as bundle.virga attaches it, then compute_opacity
+        and get_fluxes with reflected light): the starlight absorbed in the cloudy atmosphere.
+        """
+        vj = self._vj
+        ref = self.anchor['cld']
+        wno = 1e4 / np.asarray(ref['wave'], dtype=float)
+        df = vj.picaso_format(np.asarray(cld['opd_per_layer']), np.asarray(cld['single_scattering']),
+                              np.asarray(cld['asymmetry']), pressure=np.asarray(ref['pressure']), wavenumber=wno)
+        bundle.clouds(df=df)
+        try:
+            fr = FluxResidual.from_bundle(bundle, opacityclass, temperature=T)
+            fr.net_fluxes(T)
+        finally:
+            bundle.inputs['clouds']['profile'] = bundle.inputs['clouds']['wavenumber'] = None
+        self.n_visible += 1
+        return fr._vis
 
     def model(self, T):
         """
@@ -1208,6 +1237,132 @@ class VirgaClouds:
         return clear, cld
 
 
+
+# ---------------------------------------------------------------------------------------------
+# the starlight (visible net fluxes) and its T-derivative
+# ---------------------------------------------------------------------------------------------
+
+def visible_optics(D0, R, SR, Tc, wc, gc):
+    """
+    optics.compute_opacity's mixing (stream 2, delta-Eddington), for the reflected-light solve,
+    from the clear-sky DTAU (D0 = TAUGAS + TAURAY), R = 0.99999 TAURAY and SR = raman TAURAY,
+    all (nlayer, nwno, ngauss), and the cloud's opd, w0, g0 (nlayer, nwno).
+    Returns the OpacityWEd and OpacityNoEd fields get_reflected_1d reads, as two dicts.
+    """
+    Tc, wc, gc = Tc[..., None], wc[..., None], gc[..., None]
+    tauray = R / 0.99999
+    dtau = D0 + Tc
+    sc = wc * Tc
+    ftau_cld = sc / (sc + tauray)
+    ftau_ray = tauray / (tauray + sc)
+    cosb = np.broadcast_to(gc, dtau.shape)
+    w0 = (SR + sc) / dtau
+    z = np.zeros((1,) + dtau.shape[1:])
+    f = cosb ** 2
+    w0d = w0 * (1. - f) / (1. - w0 * f)
+    cosbd = (cosb - f) / (1. - f)
+    dtaud = dtau * (1. - w0 * f)
+    wed = dict(DTAU=dtaud, TAU=np.concatenate([z, np.cumsum(dtaud, axis=0)]), W0=w0d, COSB=cosbd,
+               ftau_cld=ftau_cld, ftau_ray=ftau_ray, GCOS2=0.5 * ftau_ray)
+    noed = dict(DTAU=dtau, TAU=np.concatenate([z, np.cumsum(dtau, axis=0)]), W0=w0, COSB=cosb)
+    return wed, noed
+
+
+def visible_fluxes(fr, wed, noed):
+    """climate.get_fluxes' visible net fluxes (levels, layer midpoints) for these optics."""
+    from .fluxes import get_reflected_1d
+    D, G, S = fr.Disco, fr.Opagrid, fr.ScatteringPhase
+    nlev = fr.Atmosphere.nlevel
+    u0, u1 = D.ubar0 * 0 + 0.5, D.ubar1 * 0 + 0.5
+    c = np.ascontiguousarray
+    lev, mid = np.zeros(nlev), np.zeros(nlev)
+    for ig in range(G.ngauss):
+        _, out = get_reflected_1d(nlev, G.wno, G.nwno, 1, 1,
+                                  c(wed['DTAU'][:, :, ig]), c(wed['TAU'][:, :, ig]), c(wed['W0'][:, :, ig]),
+                                  c(wed['COSB'][:, :, ig]), c(wed['GCOS2'][:, :, ig]), c(wed['ftau_cld'][:, :, ig]),
+                                  c(wed['ftau_ray'][:, :, ig]), c(noed['DTAU'][:, :, ig]), c(noed['TAU'][:, :, ig]),
+                                  c(noed['W0'][:, :, ig]), c(noed['COSB'][:, :, ig]),
+                                  S.surf_reflect, u0, u1, D.cos_theta, fr.F0PI, S.single_phase, S.multi_phase,
+                                  S.frac_a, S.frac_b, S.frac_c, S.constant_back, S.constant_forward,
+                                  get_toa_intensity=0, get_lvl_flux=1)
+        fm, fp, fmm, fpm = out
+        lev += (np.sum(fp, axis=3) - np.sum(fm, axis=3))[0, 0] * G.gauss_wts[ig]
+        mid += (np.sum(fpm, axis=3) - np.sum(fmm, axis=3))[0, 0] * G.gauss_wts[ig]
+    return lev, mid
+
+
+class VisibleJacobian:
+    """
+    d(visible net fluxes)/dT: the starlight does not depend on T directly, only through the
+    optical properties: the gas's (chemistry and opacities, local: layer i moves with levels i and
+    i+1) and, with clouds, the cloud's (every layer, through the cloud tangent). For each level k
+    the optics are moved along their derivative with respect to T_k (linear, exact to first
+    order) and the visible fluxes differenced forward, at a step of VIS_REL_STEP T_k. Levels whose
+    perturbed layers get no starlight (downward visible flux below VIS_SKIP of the top's) are
+    skipped: their columns are zero.
+    """
+
+    def __init__(self, fr, clear, dclear, dW0r, cloud=None, dcloud=None):
+        """
+        fr: the residual's FluxResidual (geometry, star, Disco); clear: the clear-sky one at the
+        same T; dclear: optical_derivatives(T) (dDTAU, dW0_no_raman, .) and dW0r, the Raman W0's,
+        each (nlayer, nwno, ngauss, 2); cloud: (opd, w0, g0) on the opacity grid (nlayer, nwno),
+        or None; dcloud: their derivatives (3, nlayer, nwno, nlevel), or None.
+        """
+        self.fr = fr
+        D0 = np.asarray(clear.OpacityNoEd.DTAU, dtype=float)
+        W0nr = np.asarray(clear.OpacityWEd.W0_no_raman, dtype=float)
+        W0r = np.asarray(clear.OpacityNoEd.W0, dtype=float)
+        self.raw = [D0, W0nr * D0, W0r * D0]
+        dD, dWnr = dclear[0], dclear[1]
+        self.draw = [dD, dWnr * D0[..., None] + W0nr[..., None] * dD, dW0r * D0[..., None] + W0r[..., None] * dD]
+        nl, nw = D0.shape[:2]
+        self.cloud = cloud if cloud is not None else (np.zeros((nl, nw)),) * 3
+        self.dcloud = dcloud
+
+    def __call__(self, T):
+        T = np.asarray(T, dtype=float)
+        N = len(T)
+        nl = N - 1
+        wed, noed = visible_optics(*self.raw, *self.cloud)
+        f0 = visible_fluxes(self.fr, wed, noed)
+        # starlight reaching each layer: the downward visible flux at its top, all wavelengths
+        down = np.abs(f0[0])
+        reach = np.zeros(nl, bool)
+        top = max(abs(f0[0][0]), 1e-300)
+        reach[:] = (np.abs(f0[0][:-1] - f0[0][-1]) > VIS_SKIP * top) | (down[:-1] > VIS_SKIP * top)
+        Jlev, Jmid = np.zeros((N, N)), np.zeros((N, N))
+        for k in range(N):
+            layers = [i for i in (k - 1, k) if 0 <= i < nl]
+            dc = None
+            if self.dcloud is not None:
+                dc = self.dcloud[..., k]
+                moved = np.flatnonzero(np.any(dc != 0, axis=(0, 2)))
+                layers = sorted(set(layers) | set(moved.tolist()))
+            if not any(reach[i] for i in layers):
+                self.n_skipped += 1
+                continue
+            h = VIS_REL_STEP * T[k]
+            raw = [a.copy() for a in self.raw]
+            for a, da in zip(raw, self.draw):
+                if k < nl:
+                    a[k] += h * da[k, ..., 0]
+                if k >= 1:
+                    a[k - 1] += h * da[k - 1, ..., 1]
+            cloud = self.cloud
+            if dc is not None:
+                cloud = [np.maximum(self.cloud[0] + h * dc[0], 0.0), self.cloud[1] + h * dc[1],
+                         self.cloud[2] + h * dc[2]]
+            f1 = visible_fluxes(self.fr, *visible_optics(*raw, *cloud))
+            Jlev[:, k] = (f1[0] - f0[0]) / h
+            Jmid[:, k] = (f1[1] - f0[1]) / h
+            self.n_columns += 1
+        return Jlev, Jmid, f0
+
+    n_skipped = 0
+    n_columns = 0
+
+
 class CoupledFluxResidual:
     """
     The flux residual r(T) with chemistry and opacities evaluated at T itself, which is what
@@ -1235,6 +1390,8 @@ class CoupledFluxResidual:
         self._key = None                    # (anchor, tangent) the cached residual used
         self.n_rebuilds = 0
         self.n_advances = self.n_limited = 0
+        self.vis_jac_calls = self.vis_jac_columns = 0       # the starlight's Jacobian (with a star)
+        self.vis_jac_time = 0.0
         fr = self._at(np.asarray(T0, dtype=float))
         self.pressure, self.nlevel = fr.pressure, fr.nlevel
 
@@ -1294,6 +1451,8 @@ class CoupledFluxResidual:
         clear = a['clear'] if at_anchor else self._clear_at(T)
         cld = cl.model(T)
         fr = cl.attach(clear, cld)
+        if clear.compute_reflected:                  # starlight in the cloudy atmosphere at T
+            fr._vis = cl.visible(self.bundle, self.opacityclass, T, cld)
         self._fr, self._T, self._cld, self._clear, self._key = fr, T.copy(), cld, clear, (id(a), id(t))
         return fr
 
@@ -1352,7 +1511,7 @@ class CoupledFluxResidual:
             else:
                 fr = FluxResidual.from_bundle(self.bundle, self.opacityclass, temperature=Tp)
             return [np.array(a, dtype=float) for a in (fr.OpacityNoEd.DTAU, fr.OpacityWEd.W0_no_raman,
-                                                       fr.OpacityNoEd.COSB)]
+                                                       fr.OpacityNoEd.COSB, fr.OpacityNoEd.W0)]
         out = None
         for parity in (0, 1):
             mask = (np.arange(len(T)) % 2 == parity).astype(float)
@@ -1363,11 +1522,22 @@ class CoupledFluxResidual:
                 k = i if i % 2 == parity else i + 1      # the level of layer i that moved
                 for o, ap, am in zip(out, plus, minus):
                     o[i, ..., k - i] = (ap[i] - am[i]) / (2 * h[k])
+        self._dW0r = out.pop()            # the Raman-weighted W0's (visible light only)
         if self.clouds is None:
             self._T = None   # the bundle now holds a perturbed T; force a rebuild on the next call
         # with clouds, the cached residuals (and the anchor's clear-sky one) do not depend on
         # the bundle, and any other T rebuilds the bundle from scratch
         return out
+
+    def _visible_jacobian(self, T, fr, clear, dclear, cloud=None, dcloud=None):
+        """The starlight's part of dr/dT (VisibleJacobian), in the residual's normalization."""
+        t0 = time.perf_counter()
+        vjac = VisibleJacobian(fr, clear, dclear, self._dW0r, cloud, dcloud)
+        Jlev, Jmid, _ = vjac(T)
+        self.vis_jac_calls += 1
+        self.vis_jac_columns += vjac.n_columns
+        self.vis_jac_time += time.perf_counter() - t0
+        return fr.rfacv * _assemble(Jlev, Jmid) / fr.norm
 
     def _mix_cloud(self, dclear, fr, clear):
         """
@@ -1445,7 +1615,10 @@ class CoupledFluxResidual:
                                                                 fr.ScatteringPhase, fr.Disco, fr.Opagrid, *dprops,
                                                                 T=T, return_flux=True)
             fr._seed(T, Flev, Fmid)
-            return fr.rfaci * _assemble(Jlev, Jmid) / fr.norm
+            J = fr.rfaci * _assemble(Jlev, Jmid) / fr.norm
+            if fr.compute_reflected and VISIBLE_JACOBIAN:
+                J = J + self._visible_jacobian(T, fr, fr, dprops)
+            return J
         t0 = time.perf_counter()
         self._at(T)                                                          # makes sure there is an anchor
         dclear = None
@@ -1471,6 +1644,13 @@ class CoupledFluxResidual:
             Jlev, Jmid, Flev, Fmid = thermal_flux_jacobian_full(*args, T=T, return_flux=True)
         fr._seed(T, Flev, Fmid)
         J = fr.rfaci * _assemble(Jlev, Jmid) / fr.norm
+        if fr.compute_reflected and VISIBLE_JACOBIAN:
+            rg = cl.on_grid(self._cld, fr.Opagrid.wno)
+            cloud = [rg(self._cld[k]) for k in ('opd_per_layer', 'single_scattering', 'asymmetry')]
+            dcloud = None
+            if analytic:                     # the cloud's response along each level's T
+                dcloud = np.einsum('jmqw,jmk->qjwk', basis, cl.tangent['coef_flat'])
+            J = J + self._visible_jacobian(T, fr, self._clear, dclear, cloud, dcloud)
         if cl.jacobian == 'fd':
             J = J + self.cloud_jacobian_fd(T)
         cl.jac_calls += 1
