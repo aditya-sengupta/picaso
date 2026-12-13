@@ -82,8 +82,9 @@ def run_picaso(bundle):
     orig = clim.t_start
     with CompileClock() as clock:
         def t_start(*a, **k):
+            nstr = np.array(a[1], dtype=int)          # the zones this inner solve holds fixed
             out = orig(*a, **k)
-            trace.append((*clock.now(), np.array(out[0], dtype=float)))
+            trace.append((*clock.now(), np.array(out[0], dtype=float), nstr))
             return out
         clim.t_start = t_start
         try:
@@ -95,7 +96,7 @@ def run_picaso(bundle):
     return dict(T=np.asarray(out['temperature'], float), wall=wall, wall_raw=wall_raw,
                 converged=int(out['converged']), rcb_layer=int(cvz[1]), nstr=cvz[:6],
                 t=np.array([x[1] for x in trace]), t_raw=np.array([x[0] for x in trace]),
-                T_hist=np.array([x[2] for x in trace]))
+                T_hist=np.array([x[2] for x in trace]), nstr_hist=np.array([x[3] for x in trace]))
 
 
 def run_new(bundle, T0, rcb_layer, zones=False, two_zones=False, zone_options=None):
@@ -103,7 +104,12 @@ def run_new(bundle, T0, rcb_layer, zones=False, two_zones=False, zone_options=No
     trace = []
     with CompileClock() as clock:
         def on_iterate(system, lnT, s, G):
-            trace.append((*clock.now(), np.exp(lnT), s, G))
+            b = [s, s, s] if system.window is None else list(system.window)
+            if system.window is not None:
+                b[system.moving] = s
+            info = system.iter_info or {}
+            trace.append((*clock.now(), np.exp(lnT), s, G, np.array(b), info.get('limited', 0),
+                          info.get('frozen', 0)))
         rn.RCBPressureSystem.on_iterate = staticmethod(on_iterate)
         clouds = rn.VirgaClouds(bundle, AdiabatBundle)
         if zones:
@@ -122,7 +128,9 @@ def run_new(bundle, T0, rcb_layer, zones=False, two_zones=False, zone_options=No
                 newton_its=out['newton_its'], n_discontinuities=len(out['discontinuities']),
                 t=np.array([x[1] for x in trace]), t_raw=np.array([x[0] for x in trace]),
                 T_hist=np.array([x[2] for x in trace]),
-                s_hist=np.array([x[3] for x in trace]), G_hist=np.array([x[4] for x in trace]))
+                s_hist=np.array([x[3] for x in trace]), G_hist=np.array([x[4] for x in trace]),
+                bounds_hist=np.array([x[5] for x in trace]),          # [s1, s2, s3] in ln P (bar)
+                limited_hist=np.array([x[6] for x in trace]), frozen_hist=np.array([x[7] for x in trace]))
 
 
 def cloudless_start(model):
@@ -234,6 +242,162 @@ def animate(models, other='new', name='cloudy_benchmark', speed=5.0, fps=10, sta
     print('wrote', out)
 
 
+def _picaso_bounds(nstr, P):
+    """PICASO's zones (nstr) as three boundary pressures [top of the upper convective zone, top
+    of the window, top of the lower zone]; one zone gives three equal values."""
+    n = [int(k) for k in nstr]
+    if n[3] != 0:
+        return np.array([P[n[1]], P[n[3]], P[n[4]]])
+    return np.array([P[n[1]]] * 3)
+
+
+def animate_rcb(models, name, speed=10.0, fps=10, start='cloudless'):
+    """
+    PICASO's climate() against the two-zone solver, per model (columns):
+      (1) the T-P profile each solver holds at that wall time, with its RCB marked;
+      (2) the RCB pressure against wall time: the upper zone's top (line) and, with two zones,
+          the radiative window between them (band), for both solvers;
+      (3) the number of levels the new solver's limited Newton is limiting (and freezing);
+      (4) distance from each solver's own answer.
+    """
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    from matplotlib.animation import FuncAnimation, FFMpegWriter
+    PIC, NEW, LIM, FRZ, START = '#2563eb', '#1f2937', '#d97706', '#9a3412', '#9ca3af'
+    tag = {'nc': '_nc', 'f': '', 'cloudless': '_cl'}[start]
+    runs = {m: {k: np.load(os.path.join(OUT, f'{m}_{k}{tag}.npz'), allow_pickle=True) for k in ('picaso', 'two')}
+            for m in models}
+    for m, r in runs.items():
+        if 'nstr_hist' not in r['picaso'] or 'bounds_hist' not in r['two']:
+            raise SystemExit(f'{m}: rerun with the current benchmark_cloudy.py (no RCB/limiter history saved)')
+    t_end = max(float(r[k]['wall']) for r in runs.values() for k in r)
+    nm = len(models)
+    fig, axs = plt.subplots(4, nm, figsize=(4.3 * nm, 11.5), layout='constrained', sharex='row',
+                            gridspec_kw=dict(height_ratios=[1.7, 1.15, 0.45, 0.9]))
+    axs = axs.reshape(4, nm)
+    state = []
+    for j, m in enumerate(models):
+        a, b = runs[m]['picaso'], runs[m]['two']
+        P = a['P']
+        N = len(P)
+        pa = np.array([_picaso_bounds(n, P) for n in a['nstr_hist']])             # (n_outer, 3), bar
+        pb = np.exp(b['bounds_hist'])                                               # (n_iter, 3), bar
+        # (1) T-P
+        ax = axs[0, j]
+        ax.semilogy(a['T_db'], P, color=START, ls='--', lw=1.0, label='start (our cloudless solution)')
+        ax.semilogy(a['T'], P, color=PIC, lw=0.8, alpha=0.25)
+        ax.semilogy(b['T'], P, color=NEW, lw=0.8, alpha=0.25)
+        lp, = ax.semilogy(a['T_db'], P, color=PIC, lw=2.0, label='PICASO climate()')
+        ln, = ax.semilogy(a['T_db'], P, color=NEW, lw=1.3, label='new solver (two-zone bracket)')
+        rp = ax.axhline(np.nan, color=PIC, lw=0.8, ls=':')
+        rn_ = ax.axhline(np.nan, color=NEW, lw=0.8, ls=':')
+        ax.set_ylim(P[-1], P[0])
+        ax.set_xlim(min(a['T'].min(), b['T'].min()) * 0.85, max(a['T'].max(), b['T'].max()) * 1.05)
+        ax.set_xlabel('T (K)')
+        ax.set_title(m, loc='left', fontsize=10)
+        if j == 0:
+            ax.set_ylabel('P (bar)')
+            ax.legend(fontsize=7, frameon=False, loc='lower left')
+        status = ax.text(0.97, 0.97, '', transform=ax.transAxes, fontsize=7.5, family='monospace',
+                         ha='right', va='top')
+        # (2) RCB against time
+        ax = axs[1, j]
+        ax.set_yscale('log')
+        ax.set_ylim(P[-1], P[0])
+        for fin, c in ((_picaso_bounds(a['nstr'], P), PIC), (np.exp(b['bounds_hist'][-1]), NEW)):
+            ax.axhline(fin[0], color=c, lw=0.6, alpha=0.3)
+        ra, = ax.plot([], [], color=PIC, lw=1.8, drawstyle='steps-pre', label='PICASO: top of convection')
+        rb, = ax.plot([], [], color=NEW, lw=1.0, marker='.', ms=2.5, label='new: top of convection')
+        ax.fill_between([], [], [], color=PIC, alpha=0.18, label='PICASO: radiative window')
+        ax.fill_between([], [], [], color=NEW, alpha=0.18, label='new: radiative window')
+        if j == 0:
+            ax.set_ylabel('RCB pressure (bar)')
+            ax.legend(fontsize=6.5, frameon=False, loc='lower right', ncol=1)
+        ax.set_xlim(0, t_end * 1.02)
+        # (3) limiting
+        ax3 = axs[2, j]
+        ax3.set_ylim(0, N)
+        ax3.set_xlim(0, t_end * 1.02)
+        if j == 0:
+            ax3.set_ylabel('levels\nlimited')
+        ax3.plot([], [], color=LIM, lw=4, label='limiting active (levels limited)')
+        ax3.plot([], [], color=FRZ, lw=4, label='levels frozen (cycle across a jump of r)')
+        if j == 0:
+            ax3.legend(fontsize=6.5, frameon=False, loc='upper right')
+        # (4) convergence
+        ax4 = axs[3, j]
+        ax4.set_yscale('log')
+        ax4.set_ylim(1e-10, 2)
+        ax4.set_xlim(0, t_end * 1.02)
+        ax4.set_xlabel('wall time, numba compilation excluded (s)')
+        if j == 0:
+            ax4.set_ylabel('max |T - T_final| / T_final')
+        for d, c in ((a, PIC), (b, NEW)):
+            err = np.max(np.abs(d['T_hist'] - d['T'][None]) / d['T'][None], axis=1)
+            ax4.plot(d['t'], np.maximum(err, 1e-10), color=c, lw=0.7, alpha=0.2)
+        ca, = ax4.plot([], [], color=PIC, lw=1.6, marker='o', ms=2)
+        cb, = ax4.plot([], [], color=NEW, lw=1.0, marker='o', ms=1.5)
+        errs = {id(d): np.maximum(np.max(np.abs(d['T_hist'] - d['T'][None]) / d['T'][None], axis=1), 1e-10)
+                for d in (a, b)}
+        state.append(dict(a=a, b=b, P=P, pa=pa, pb=pb, lp=lp, ln=ln, rp=rp, rn=rn_, ra=ra, rb=rb,
+                          ax2=axs[1, j], ax3=ax3, ca=ca, cb=cb, errs=errs, status=status, polys=[]))
+    title = fig.suptitle('', fontsize=11)
+
+    def window_band(ax, t, bounds, color, steps):
+        """the radiative window (s2 < s3) as a band over the times it is open"""
+        lo, hi = bounds[:, 1], bounds[:, 2]
+        open_ = hi > lo * (1 + 1e-9)
+        return ax.fill_between(t, lo, hi, where=open_, color=color, alpha=0.18, lw=0,
+                               step='pre' if steps else 'post', interpolate=False)
+
+    def frame(k):
+        t = k * speed / fps
+        for st in state:
+            a, b = st['a'], st['b']
+            for p in st['polys']:
+                p.remove()
+            st['polys'] = []
+            na = int(np.searchsorted(a['t'], t, side='right'))
+            nb = int(np.searchsorted(b['t'], t, side='right'))
+            if na:
+                st['lp'].set_xdata(a['T_hist'][na - 1])
+                st['rp'].set_ydata([st['pa'][na - 1, 0]] * 2)
+                ta = np.concatenate([[0.0], a['t'][:na]])
+                ya = np.vstack([st['pa'][:1], st['pa'][:na]])
+                st['ra'].set_data(ta, ya[:, 0])
+                st['polys'].append(window_band(st['ax2'], ta, ya, PIC, True))
+                st['ca'].set_data(a['t'][:na], st['errs'][id(a)][:na])
+            if nb:
+                st['ln'].set_xdata(b['T_hist'][nb - 1])
+                st['rn'].set_ydata([st['pb'][nb - 1, 0]] * 2)
+                st['rb'].set_data(b['t'][:nb], st['pb'][:nb, 0])
+                st['polys'].append(window_band(st['ax2'], b['t'][:nb], st['pb'][:nb], NEW, False))
+                tt = b['t'][:nb]
+                st['polys'].append(st['ax3'].fill_between(tt, 0, b['limited_hist'][:nb], step='post',
+                                                          color=LIM, lw=0))
+                st['polys'].append(st['ax3'].fill_between(tt, 0, b['frozen_hist'][:nb], step='post',
+                                                          color=FRZ, lw=0))
+                st['cb'].set_data(tt, st['errs'][id(b)][:nb])
+            lim = int(b['limited_hist'][nb - 1]) if nb else 0
+            st['status'].set_text(
+                f"PICASO {'done' if t >= float(a['wall']) else 'running'} ({float(a['wall']):.0f} s)\n"
+                f"new    {'done' if t >= float(b['wall']) else 'running'} ({float(b['wall']):.0f} s)\n"
+                + (f"limiting {lim} levels" if lim and t < float(b['wall']) else
+                   ('limiting inactive' if t < float(b['wall']) else '')))
+        title.set_text(f'PICASO climate() vs the new solver, self-consistent virga clouds, from our cloudless '
+                       f'solutions: wall time {t:5.1f} s (shown at {speed:g}x)')
+        return []
+
+    n_frames = int(np.ceil(t_end * fps / speed)) + 2 * fps
+    anim = FuncAnimation(fig, frame, frames=n_frames, blit=False)
+    out = os.path.join(OUT, f'{name}.mp4')
+    anim.save(out, writer=FFMpegWriter(fps=fps, bitrate=3000), dpi=100)
+    frame(n_frames - 1)
+    fig.savefig(os.path.join(OUT, f'{name}_final.png'), dpi=130)
+    print('wrote', out)
+
+
 def report(model, solver, P, res, ev):
     """Zones, our residual at the solution's radiative levels, and its stability there."""
     nstr = [int(k) for k in res['nstr']]
@@ -261,6 +425,8 @@ def main():
     ap.add_argument('--other', default='new', help='animation: the solver shown against PICASO')
     ap.add_argument('--name', default='cloudy_benchmark', help='animation: output name')
     ap.add_argument('--animate', nargs='+')
+    ap.add_argument('--animate-rcb', nargs='+', help='animation of T, the RCB and limiting against wall time')
+    ap.add_argument('--speed', type=float, default=10.0, help='animation: wall seconds per video second')
     ap.add_argument('--start', default='cloudless', choices=['cloudless', 'f', 'nc'],
                     help="start from our own cloudless solution at the same Teff and g (cloudless, the "
                          "default), the model's own Diamondback profile (f) or Diamondback's cloudless "
@@ -271,6 +437,8 @@ def main():
                     help="new solver: the RCB search's starting level (default: Diamondback's RCB layer)")
     args = ap.parse_args()
     os.makedirs(OUT, exist_ok=True)
+    if args.animate_rcb:
+        return animate_rcb(args.animate_rcb, args.name, speed=args.speed, start=args.start)
     if args.animate:
         return animate(args.animate, other=args.other, name=args.name, start=args.start)
     stem = f'{args.model}_m0.0_co1.0'

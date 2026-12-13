@@ -14,6 +14,7 @@ See nlp_rcb_formulation.md and nlp_rcb_progress.md at the repo root.
 import time
 from collections import namedtuple
 
+import os
 import numpy as np
 
 from .climate import calculate_atm, get_fluxes, replace_temp, make_opagrid as _make_opagrid
@@ -32,6 +33,10 @@ TRIAL_FACTOR = 1.0
 # r it has just evaluated) while limiting is inactive and the last step cut max|G| by at least
 # 1/REUSE_RATIO; otherwise it evaluates it afresh. Convergence is judged on the exact residual.
 REUSE_RATIO = 0.25
+# The cloud tangent's Kzz part includes Kzz's dependence on the clear-sky convective flux, which
+# costs a whole clear-sky flux Jacobian per cloud tangent; False leaves that term out (the
+# Jacobian is then approximate; convergence is still judged on the exact residual).
+KZZ_FLUX_TANGENT = os.environ.get('RCB_KZZ_FLUX_TANGENT', '1') == '1'
 TANGENT_REUSE = 1e-3
 START_STEP = 4        # levels to move the RCB search's start down when Newton fails there
 DEEP_PRED_MAX = 0.2   # largest |d ln T| the deep check's tangent predictor may move a level
@@ -323,8 +328,10 @@ class RCBPressureSystem:
     """
 
     # optional hook, on_iterate(system, lnT, s, max_abs_G): called after every Newton iterate
-    # (solve_limited: with the temperatures the residual was evaluated at)
+    # (solve_limited: with the temperatures the residual was evaluated at). system.iter_info then
+    # holds the iterate's limiter state: dict(limited=<levels limited>, frozen=<levels frozen>)
     on_iterate = None
+    iter_info = None
 
     def __init__(self, fr, adiabat):
         self.fr, self.adiabat = fr, adiabat
@@ -608,6 +615,7 @@ class RCBPressureSystem:
                       + (', step clipped at the T bounds' if pinned and pinned[-1] else '')
                       + f', min/max T {T.min():.0f}/{T.max():.0f} K{cloud}', flush=True)
             if self.on_iterate is not None:
+                self.iter_info = dict(limited=int(limited.sum()) if active else 0, frozen=int(frozen.sum()))
                 self.on_iterate(self, lnv, s, m)
             if m < tol and not active:
                 break
@@ -756,6 +764,7 @@ class RCBPressureSystem:
                 exact = False
             lnT, G = lnT + dy, G_new
             if self.on_iterate is not None:
+                self.iter_info = dict(limited=0, frozen=0)
                 self.on_iterate(self, lnT, s, float(np.max(np.abs(G))))
             if v:
                 T = np.exp(lnT)
@@ -947,10 +956,19 @@ def solve_rcb_pressure(system, lnT0, s0, G_tol=1e-9, newton_max_iter=30, verbose
             is_stable = h_m <= 0
             good = is_stable and r_m[m + 1] >= 0.0
         except RuntimeError as e:
-            is_stable = good = False
-            lnT_m = None
-            stats['path'].append((m, np.nan, np.nan))
-            say(f'    continuation to level {m} failed ({e})')
+            # the path from lo can cross a jump the continuation cannot follow (a cloud base moving
+            # through a level); the start profile may lie on the far side of it: solve there directly
+            say(f'    continuation to level {m} failed ({e}); solving there from the start profile')
+            lnT_d, G_d = newton_at(lnP[m], np.asarray(lnT0, dtype=float), WALK_TOL)
+            if G_d < WALK_TOL:
+                lnT_m, h_m, r_m = level(m, lnT_d)
+                is_stable = h_m <= 0
+                good = is_stable and r_m[m + 1] >= 0.0
+            else:
+                is_stable = good = False
+                lnT_m = None
+                stats['path'].append((m, np.nan, np.nan))
+                say(f'    no solution at level {m} from the start profile either (|G|={G_d:.1e})')
         stats['bracket'].append((m, 'good' if good else ('r<0' if is_stable else 'too deep')))
         say(f'  level {m}: ' + ('good (stable, r >= 0): the RCB is at or below it' if good else
                                 ('stable but r < 0 below it: the RCB is above it' if is_stable else
@@ -1380,9 +1398,12 @@ class CoupledFluxResidual:
         N = len(v)
         I = np.eye(N)
         dclear = self.optical_derivatives(v)
-        Jlev_c, Jmid_c = thermal_flux_jacobian_full(clear.Atmosphere, clear.OpacityWEd, clear.OpacityNoEd,
-                                                    clear.ScatteringPhase, clear.Disco, clear.Opagrid,
-                                                    *dclear, T=v)
+        if KZZ_FLUX_TANGENT:
+            Jlev_c, Jmid_c = thermal_flux_jacobian_full(clear.Atmosphere, clear.OpacityWEd, clear.OpacityNoEd,
+                                                        clear.ScatteringPhase, clear.Disco, clear.Opagrid,
+                                                        *dclear, T=v)
+        else:                               # Kzz's convective-flux term left out of its tangent
+            Jlev_c, Jmid_c = np.zeros((N, N)), np.zeros((len(a['Fmid']), N))
         A = clear.Atmosphere
         # d(sum of the top upward flux) ~ d(net flux at the top level): the downward IR at the
         # top is ~3e-4 of the upward
@@ -1733,8 +1754,13 @@ def _bracket_boundary(system, slot, k0, lnT0, k_good_lim, k_bad_lim, region, G_t
     solved = {k0: lnT0}
 
     def newton_at(s, guess, tol):
-        lnT, info = system.solve(s, guess, tol=(TRIAL_FACTOR if tol == WALK_TOL else 0.1) * tol,
-                                 max_iter=newton_max_iter, broyden=True)
+        try:
+            lnT, info = system.solve(s, guess, tol=(TRIAL_FACTOR if tol == WALK_TOL else 0.1) * tol,
+                                     max_iter=newton_max_iter, broyden=True)
+        except ArithmeticError as e:        # e.g. virga's Kzz at an absurd trial T: a failed solve
+            stats['newton_solves'] += 1
+            say(f'    trial at s={s:.5f} failed ({type(e).__name__}: {e})')
+            return np.asarray(guess, dtype=float), np.inf
         stats['newton_solves'] += 1
         stats['newton_its'] += info['iterations']
         return lnT, info['max_abs_G']
