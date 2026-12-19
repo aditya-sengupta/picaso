@@ -2,6 +2,7 @@
 \usepackage[margin=1in]{geometry}
 \usepackage{amsmath,amssymb,bm}
 \usepackage{booktabs}
+\usepackage[round,sort&compress]{natbib}
 \usepackage[hidelinks]{hyperref}
 
 \newcommand{\dd}{\mathrm{d}}
@@ -16,8 +17,10 @@ with self-consistent clouds and irradiation}
 \begin{document}
 \maketitle
 
-\noindent This note describes only the numerical scheme. Benchmarks and results are in
-\texttt{nlp\_rcb\_clouds.md} and \texttt{nlp\_rcb\_speed\_irradiation.md}.
+\noindent This note describes only the numerical scheme. It solves the same radiative--convective
+equilibrium problem as PICASO's climate model \citep{batalha2019,mukherjee2023}, which follows
+\citet{marley1999}, with self-consistent virga clouds \citep{ackerman2001,rooney2022}. Benchmarks and results are in
+\texttt{nlp\_rcb\_clouds.md} and \texttt{nlp\_rcb\_speed\_irradiation.md}; the cloudy benchmarks are the Diamondback models of \citet{morley2024}.
 
 %======================================================================
 \section{Discretization and residual}
@@ -25,7 +28,7 @@ with self-consistent clouds and irradiation}
 The atmosphere has $N$ levels at fixed pressures $P_0<\dots<P_{N-1}$ and $N-1$ layers; layer $i$
 lies between levels $i$ and $i+1$. The unknowns are $x=\ln T\in\mathbb{R}^N$ at the levels.
 
-\paragraph{Flux residual.} With PICASO's two-stream (Toon) fluxes, the net flux is
+\paragraph{Flux residual.} With PICASO's two-stream fluxes \citep{toon1989}, the net flux is
 \begin{equation}
   F_{\rm net} = f_{\rm IR}\,F_{\rm IR}(T) + f_{\rm vis}\,F_{\rm vis}(T) + F_{\rm tidal},
 \end{equation}
@@ -85,7 +88,7 @@ The RCB search looks for a consistent root.
 \section{Path following in \texorpdfstring{$s$}{s}}
 
 For fixed $s$, $G(x;s)=0$ is solved by Newton (\S\ref{sec:newton}). The solution curve $x(s)$ is
-followed by a tangent predictor and a Newton corrector:
+followed by a tangent predictor and a Newton corrector \citep{allgower1990}:
 \begin{equation}
   x^{\rm pred} = \operatorname{clip}\!\Bigl(x + \Delta s\,\frac{\dd x}{\dd s}\Bigr),\qquad
   \frac{\dd x}{\dd s} = -\Bigl(\frac{\partial G}{\partial x}\Bigr)^{-1}\frac{\partial G}{\partial s},
@@ -148,7 +151,7 @@ $\Tmax=5199.9$\,K.
 \subsection{Cloud-free: Newton--Broyden with backtracking}
 \begin{itemize}
   \item The step is capped at $\max|\Delta x|\le0.3$, with backtracking on $\max|G|$.
-  \item After the first exact Jacobian, $J$ is updated by the ``good'' Broyden rule,
+  \item After the first exact Jacobian, $J$ is updated by the ``good'' Broyden rule \citep{broyden1965,dennis1996},
   $J\leftarrow J+(\Delta G-J\Delta x)\Delta x^\top/\Delta x^\top\Delta x$.
   \item If the line search fails with an updated $J$, the exact Jacobian is recomputed and the
   step retried.
@@ -156,10 +159,10 @@ $\Tmax=5199.9$\,K.
 
 \subsection{Cloudy: limited Newton}
 The virga cloud is discontinuous in $T$: condensation switches on where $T$ crosses a
-condensation curve, and $K_{zz}$'s flux-ratio clamps switch mixing by large factors. A line
+condensation curve, and the clamps on $K_{zz}$'s convective-flux ratio \citep{gierasch1985,ackerman2001} switch mixing by large factors. A line
 search on such a residual stalls, and plain step clipping makes the Jacobian inconsistent with
-the step. The scheme instead borrows \emph{device-input limiting} from circuit simulation (SPICE
-\texttt{pnjlim}).
+the step. The scheme instead borrows \emph{device-input limiting} from circuit simulation, SPICE's
+junction limiter \texttt{pnjlim} \citep{nagel1975}.
 
 The ``device'' is the flux residual $r$, with its chemistry, opacities and cloud, evaluated at an
 input $v$ of level temperatures; $v=h(x)=e^x$ when unlimited. Iteration $k$ does the following.
@@ -229,19 +232,19 @@ profile keeps full Newton steps.
 $\partial F_{\rm IR}/\partial T$ is computed exactly by a fused kernel
 (\texttt{flux\_jacobian.py}). It differentiates PICASO's two-stream solve with respect to five
 primitives per layer: $\Delta\tau$, $\omega_0$, $g$, and the Planck function at the layer's top
-and bottom. The derivatives are propagated through the tridiagonal and angle sweeps. The kernel
+and bottom. The derivatives are propagated through the tridiagonal and angle sweeps, in the forward mode of algorithmic differentiation \citep{griewank2008}. The kernel
 returns the fluxes as well.
 
 \subsection{Gas optical properties}
 Chemistry and gas opacity are local: layer $i$ depends on $T_i$ and $T_{i+1}$. Their
-$T$-derivatives come from central differences over two colourings of the levels (even and odd),
+$T$-derivatives come from central differences over two colourings of the levels (even and odd; \citealt{curtis1974}),
 so the whole column costs 4 opacity evaluations. Two pieces are recorded: the derivatives of
 $\Delta\tau$, $\omega_0^{\rm no\,raman}$ and $g$ (thermal), and the Raman-weighted $\omega_0$
 (starlight).
 
 \subsection{Cloud}
 The cloud's optical depth, single-scattering albedo and asymmetry in a layer depend on $T$
-everywhere below it, through the condensate march, sedimentation and $K_{zz}$ (including
+everywhere below it, through the condensate march, sedimentation \citep{ackerman2001,rooney2022} and $K_{zz}$ (including
 $K_{zz}$'s dependence on the convective flux).
 
 \paragraph{The cloud tangent.} A compiled tangent of virga's march (\texttt{virga\_tangent.py})
@@ -273,7 +276,7 @@ optical properties. Each opacity state stores the clear-sky gas quantities
 \[
   D_0=\tau_{\rm gas}+\tau_{\rm ray},\qquad R=0.99999\,\tau_{\rm ray},\qquad S=\varrho\,\tau_{\rm ray}
 \]
-($\varrho$ the Raman factor), recovered from the clear state's $\Delta\tau$,
+($\varrho$ the Raman factor; \citealt{pollack1986}), recovered from the clear state's $\Delta\tau$,
 $\omega_0^{\rm no\,raman}$ and $\omega_0$, together with the cloud's $(\tau_c,\omega_c,g_c)$.
 
 \paragraph{Rebuilding the optics.} From these, \texttt{compute\_opacity}'s fields are rebuilt
@@ -284,13 +287,13 @@ exactly:
   f_{\rm ray}=\frac{\tau_{\rm ray}}{\tau_{\rm ray}+\omega_c\tau_c},\qquad
   \overline{\cos^2}=\tfrac12 f_{\rm ray}.
 \end{align}
-The delta-Eddington scaling ($f=g^2$) then gives
+The delta-Eddington scaling ($f=g^2$; \citealt{joseph1976}) then gives
 \begin{equation}
   \omega_0'=\frac{\omega_0(1-f)}{1-\omega_0f},\qquad g'=\frac{g-f}{1-f},\qquad
   \Delta\tau'=\Delta\tau(1-\omega_0f),
 \end{equation}
 and the cumulative optical depths follow. Running PICASO's reflected-light solve
-(\texttt{get\_reflected\_1d}, $\bar\mu_0=\bar\mu_1=\tfrac12$, per correlated-$k$ Gauss point)
+(\texttt{get\_reflected\_1d}, $\bar\mu_0=\bar\mu_1=\tfrac12$, per correlated-$k$ Gauss point; \citealt{lacis1991})
 on these fields reproduces PICASO's own $F_{\rm vis}$ to machine precision.
 
 \paragraph{Differencing.} Let $\partial_k$ denote the derivative with respect to $T_k$. For each
@@ -333,5 +336,8 @@ $h/T_k$ & $10^{-4}$ & starlight forward-difference step \\
 \bottomrule
 \end{tabular}
 \end{center}
+
+\bibliographystyle{plainnat}
+\bibliography{nlp_rcb_scheme}
 
 \end{document}
