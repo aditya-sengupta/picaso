@@ -26,20 +26,26 @@ def bond_albedo(semimajor, grav, tint, fsed):
     filename = f"unified_tint{tint}_grav{grav}_semimajor{semimajor:.2f}_{fsed_str}.h5"
     with h5py.File(os.path.join(picaso_path, "..", "data", "unified_restart", filename)) as f:
         teff = f.attrs["effective_temperature"]
-        upward = f["flux_ir_attop"][:].sum()
-        net = f["flux_balance_flux_net_ir"][0]
-        downward = upward - net
-        teq = (teff ** 4 - tint ** 4) ** (1/4)
-        bond_albedo = float(1 - (16 * np.pi * c.sigma_sb * (teq * u.K) ** 4 * (semimajor * u.AU) ** 2) / luminosity)
+        #upward = f["flux_ir_attop"][:].sum()
+        #net = f["flux_balance_flux_net_ir"][0]
+        #downward = upward - net
+        print(tint, teff)
+        if tint < teff:
+            teq = (teff ** 4 - tint ** 4) ** (1/4)
+        else:
+            teq = 0
+        print((teq * u.K) ** 4 * (semimajor * u.AU) ** 2)
+        print(float((16 * np.pi * c.sigma_sb * (teq * u.K) ** 4 * (semimajor * u.AU) ** 2) / (luminosity)))
+        bond_albedo = float(1 - (16 * np.pi * c.sigma_sb * (teq * u.K) ** 4 * (semimajor * u.AU) ** 2) / (luminosity))
 
-    return bond_albedo # np.clip(bond_albedo, 0, 1)
+    return bond_albedo #np.clip(bond_albedo, 0, 1)
 
 # %%
-bond_albedo(0.5, 10, 2400, "nc")
+bond_albedo(0.5, 10, 2200, 2)
 
 # %%
 
-tints = np.arange(100, 2401, 100)
+tints = np.arange(100, 2401, 50)
 log_gravs = [3, 4.25, 5.5]
 gravs = [10, 177, 3160]
 colors = colormaps["magma"](np.linspace(0, 1, len(gravs) + 1))[:-1]
@@ -52,7 +58,7 @@ irradiation_styles = [
     (0.5, 0.45, ":"),
 ]
 track_linewidth = 2.4
-fsed = 2
+fsed = "2"
 fig, ax = plt.subplots(figsize=(8, 6))
 for semimajor, alpha, linestyle in irradiation_styles:
     for grav, color in zip(gravs, colors):
@@ -65,6 +71,7 @@ for semimajor, alpha, linestyle in irradiation_styles:
 ax.set_title(rf"$f_{{\mathrm{{sed}}}} = {fsed}$")
 ax.set_xlabel(r"$T_{\mathrm{int}}$ (K)")
 ax.set_ylabel("Bond albedo")
+ax.set_ylim((0, 1))
 
 legend_handles = [
     Line2D(

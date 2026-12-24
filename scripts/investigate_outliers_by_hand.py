@@ -173,7 +173,8 @@ def run_byhand(grav, tint, semi_major, fsed, opacity_ck, guess_from, rank=-1):
         return False
 
 opacity_ck = jdi.opannection(ck_db=ck_db, method='preweighted')
-grav, semimajor = 56, 0.02
-for tint in np.arange(400, 701, 50):
-    for fsed in [1, 2, 3, 4, 8]:
-        run_byhand(grav, tint, semimajor, fsed, opacity_ck, None)
+for semimajor in [-1]:
+    for grav in [1000]:
+        for tint in [2400]:
+            for fsed in [1, 2, 3, 4, 8]:
+                run_byhand(grav, tint, semimajor, fsed, opacity_ck, fname_from_params(grav, tint, semimajor, -1))
