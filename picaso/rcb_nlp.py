@@ -42,6 +42,9 @@ VISIBLE_JACOBIAN = os.environ.get('RCB_VISIBLE_JACOBIAN', '1') == '1'
 # The cloud tangent's Kzz part includes Kzz's dependence on the clear-sky convective flux, which
 # costs a whole clear-sky flux Jacobian per cloud tangent; False leaves that term out (the
 # Jacobian is then approximate; convergence is still judged on the exact residual).
+# The clear-sky flux Jacobian in Kzz's tangent (30 % of a cloudy Jacobian) depends on the gas only and varies slowly: it is
+# kept until some level has moved by more than this in ln T. It enters the Jacobian only, never the residual.
+KZZ_FLUX_LAG = float(os.environ.get('RCB_KZZ_FLUX_LAG', 0.02))
 KZZ_FLUX_TANGENT = os.environ.get('RCB_KZZ_FLUX_TANGENT', '1') == '1'
 TANGENT_REUSE = 1e-3
 START_STEP = 4        # levels to move the RCB search's start down when Newton fails there
@@ -82,6 +85,14 @@ CYCLE_G = 3e-2
 PIN_ITS = 2
 STALL_ITS = 12
 FLAT_ITS = 4
+# Two earlier stops. A trial solve (RCBPressureSystem.near_ok) whose max|G| has not halved in NEAR_ITS iterations is accepted if its
+# best iterate's exact residual is below NEAR_FACTOR times the tolerance: it only has to decide a level, and that decision then
+# needs a margin NEAR_FACTOR times larger. A solve is given up after WILD_ITS iterations without halving, not STALL_ITS,
+# if limiting has cut the requested step by more than WILD_MOVE in ln T three times running.
+NEAR_ITS = 3
+NEAR_FACTOR = 5.0
+WILD_ITS = 8
+WILD_MOVE = 0.3
 FLAT_RTOL = 1e-3
 # With LIMITED_NEWTON = False, cloudy solves use the line-search Newton/Broyden solve, with the
 # step capped at CLOUD_MAX_DLNT. CLOUD_LIMIT optionally limits only the cloud's input there: an
@@ -94,6 +105,14 @@ MARGIN_FACTOR = 20.0  # re-solve a level to G_tol when its decision is within th
 S_TOL = 1e-3          # in-layer bisection tolerance, as a fraction of the layer's width in ln P
 MAX_HALVINGS = 8      # step halvings in s along the path (bracket trials: BRACKET_HALVINGS)
 BRACKET_HALVINGS = 3
+OVERSHOOT = 0.13      # _guess_level: the predicted RCB is too deep by about this fraction of its distance
+# A solve that does not converge says nothing about where the RCB is. Such a level is an 'unknown' edge of the
+# bracket: provisional, and retried from its neighbor before the RCB is placed against it, then with the limited
+# Newton's step limit scaled by RETRY_LIMIT; if it still fails, up to UNKNOWN_SKIP levels beyond it are tried.
+RETRY_LIMIT = 0.5
+MAX_FLIPS = 5         # verdicts reversed by the final solve before the RCB search gives up
+UNKNOWN_SKIP = 2
+CONSISTENT = 1e-6     # max r in convective layers / nabla - nabla_ad in radiative ones for a consistent answer
 
 
 def make_opagrid(opacityclass, teff):
@@ -349,6 +368,9 @@ class RCBPressureSystem:
         self.N = len(self.P)
         self.n_flux = self.n_jac = 0
         self.n_jac_reused = 0                 # Jacobians reused (Broyden in limited Newton, or cached for a tangent)
+        self.limit_scale = 1.0                # scales T_LIMIT (retries of a failed solve)
+        self.near_ok = False                  # accept near-misses in this solve (NEAR_FACTOR); set for trial solves
+        self.cold_start = False               # True in solves from the caller's start profile (a limiter may use it)
         self._jac_cache = None                # (T, dr/dT, zone hint) of the latest limited-Newton Jacobian
         self.verbose = False                  # per-iteration output from solve(); solve_rcb_pressure sets it
         self.discontinuities = []             # solve_limited stops on a jump of r (with where and both sides)
@@ -561,13 +583,15 @@ class RCBPressureSystem:
         x = np.array(lnT0, dtype=float)
         lnv = None
         dv_prev = np.zeros(self.N)
-        delta = np.full(self.N, T_LIMIT)
+        t_limit = T_LIMIT * self.limit_scale
+        delta = np.full(self.N, t_limit)
         frozen = np.zeros(self.N, bool)
         its = 0
         disc = stop = None
         coupled = isinstance(self.fr, CoupledFluxResidual)
         dvs, ms, pinned = [], [], []
         best, best_it = np.inf, 0
+        low, x_low, lags, near = np.inf, None, [], None
         Jv = vT_prev = rv_prev = None
         newly_frozen = False
 
@@ -584,7 +608,7 @@ class RCBPressureSystem:
             else:
                 d = x - lnv
                 rev = (d * dv_prev < 0) & (np.abs(d) > 1e-12)
-                delta = np.where(rev, LIMIT_SHRINK * delta, np.minimum(LIMIT_GROW * delta, T_LIMIT))
+                delta = np.where(rev, LIMIT_SHRINK * delta, np.minimum(LIMIT_GROW * delta, t_limit))
                 delta = np.where(frozen, 0.5 * LIMIT_FLOOR, delta)
                 # a frozen input is held exactly: if it could still creep by ~LIMIT_FLOOR per
                 # iteration, the corrected residual would chase it, with a floor near 1e-7
@@ -617,7 +641,7 @@ class RCBPressureSystem:
                       + (f'limiting active on {int(limited.sum())} levels (max|ln T - ln v| {lag:.3f})'
                          if active else 'limiting inactive')
                       + (f', {int(frozen.sum())} frozen' if frozen.any() else '')
-                      + (f', min limit {delta[~frozen].min():.1e}' if (~frozen).any() and delta[~frozen].min() < T_LIMIT else '')
+                      + (f', min limit {delta[~frozen].min():.1e}' if (~frozen).any() and delta[~frozen].min() < t_limit else '')
                       + (', step clipped at the T bounds' if pinned and pinned[-1] else '')
                       + f', min/max T {T.min():.0f}/{T.max():.0f} K{cloud}', flush=True)
             if self.on_iterate is not None:
@@ -628,6 +652,17 @@ class RCBPressureSystem:
             ms.append(m)
             if m < 0.5 * best:
                 best, best_it = m, its
+            if m < low:
+                low, x_low = m, x.copy()
+            lags.append(float(np.max(np.abs(x - lnv))))
+            if self.near_ok and near is None and its - best_it >= NEAR_ITS and low < NEAR_FACTOR * tol:
+                m_low = float(np.max(np.abs(self.residual(x_low, s, exact=True))))
+                if m_low < NEAR_FACTOR * tol:
+                    x, m, near = x_low, m_low, True
+                    if v_out:
+                        print(f'      accepted for a trial: exact max|G| {m:.2e} at the best iterate, no longer falling', flush=True)
+                    break
+                near = False                      # not again in this solve
             if len(dvs) >= 3 and len(ms) >= 3 and m < CYCLE_G and abs(m - ms[-3]) <= CYCLE_REPEAT * m:
                 a, b, c = dvs[-3], dvs[-2], dvs[-1]
                 cyc = ((a * b < 0) & (b * c < 0) & (np.abs(b + c) <= CYCLE_RETURN * np.abs(c))
@@ -659,6 +694,8 @@ class RCBPressureSystem:
                 stop = 'pinned at the T bounds'
             elif its - best_it >= FLAT_ITS and flat(FLAT_ITS):
                 stop = 'max|G| flat'
+            elif its - best_it >= WILD_ITS and min(lags[-3:]) > WILD_MOVE:
+                stop = f'max|G| not halved in {WILD_ITS} iterations, with steps cut by over {WILD_MOVE}'
             elif its - best_it >= STALL_ITS:
                 stop = f'max|G| not halved in {STALL_ITS} iterations'
             if its >= max_iter or stop:
@@ -688,13 +725,13 @@ class RCBPressureSystem:
             pinned.append(bool(np.any(x != x_raw)))
             its += 1
         if v_out:
-            print(f'      {"converged" if m < tol else "NOT converged"}'
+            print(f'      {"converged" if m < tol else "nearly converged" if near else "NOT converged"}'
                   + (' on a discontinuity' if disc else '')
                   + (f' (stopped early: {stop})' if stop and m >= tol else '')
                   + f' in {its} iterations, max|G| {m:.2e}', flush=True)
         if disc:
             self.discontinuities.append(dict(disc, s=float(s)))
-        return x, dict(max_abs_G=m, iterations=its, discontinuity=disc, stalled=stop if m >= tol else None)
+        return x, dict(max_abs_G=m, iterations=its, discontinuity=disc, stalled=stop if m >= tol else None, near=bool(near))
 
     def solve(self, s, lnT0, tol=1e-10, max_iter=30, broyden=False):
         """
@@ -860,6 +897,92 @@ def _rcb_state(system, lnT, s):
             float(np.max(d[part])) if part.any() else -np.inf, r)
 
 
+def _consistent(d, f, r):
+    """Every radiative layer stable and no convective layer with r > 0 (to CONSISTENT)."""
+    rad, conv = f > 0.0, f <= 0.0
+    return not (rad.any() and np.max(d[rad]) > CONSISTENT) and not (conv.any() and np.max(r[1:][conv]) > CONSISTENT)
+
+
+def _solve_or_retry(system, s, lnT0, tol, max_iter):
+    """system.solve, and with clouds once more from lnT0 at RETRY_LIMIT if that fails; (lnT, info, solves used)."""
+    can_retry = getattr(system.fr, 'clouds', None) is not None and system.limit_scale == 1.0
+    try:
+        lnT, info = system.solve(s, lnT0, tol=tol, max_iter=max_iter, broyden=True)
+        if info['max_abs_G'] < 10 * tol or not can_retry:        # callers ask for a tenth of what they need
+            return lnT, info, 1
+    except ArithmeticError:
+        if not can_retry:
+            raise
+    system.limit_scale = RETRY_LIMIT
+    try:
+        lnT, info = system.solve(s, lnT0, tol=tol, max_iter=max_iter, broyden=True)
+    finally:
+        system.limit_scale = 1.0
+    return lnT, info, 2
+
+
+def _guess_level(lo, hi, step, r, deepest, bad=None):
+    """
+    The next level to try between a good level lo and the bracket's other end hi (step: +1 or -1, from lo to hi).
+
+    hi never tried (bad None): r, at lo's solution, is known in the convective layers beyond lo too. The boundary belongs at the
+    level whose next layer is the first with r < 0 (deepest=False), or below every layer with r > 0 (True, for the RCB: a cloud
+    can leave r < 0 above it). Turning the layers in between radiative lowers their r's, so the boundary falls short
+    of that by about OVERSHOOT of the distance.
+    hi bad, bad = (verdict, culprit, n): after 'r<0' the boundary is usually next to it: step back by 1, 2, 4... (n bad levels in a
+    row). An unstable hi names the radiative layer at fault, which has to become convective: try the level that does that.
+    Anything else: bisect.
+    """
+    mid = (lo + hi) // 2
+    ks = list(range(lo + step, hi, step))
+    if bad is not None:
+        verdict, culprit, n = bad
+        if n and verdict == 'r<0':
+            back = hi - step * (1 << n - 1)
+            return back if abs(hi - back) < abs(hi - mid) else mid
+        return culprit if n and culprit in ks else mid
+    nxt = [r[k + 1] if step > 0 else r[k] for k in ks]            # r in the layer the boundary enters after level k
+    neg = [k for k, x in zip(ks, nxt) if x < 0.0]
+    if not neg:
+        return mid
+    pos = [k for k, x in zip(ks, nxt) if x >= 0.0]
+    k = neg[0] if not (deepest and pos) else min(pos[-1] + step, ks[-1])
+    return lo + step * max(1, int(round(abs(k - lo) * (1.0 - OVERSHOOT))))
+
+
+def _root_in_layer(a, x_a, phi_a, b, width, evaluate, b_unstable, say):
+    """
+    The boundary inside a layer: s in [a, b] (a good, with solution x_a; b not) to S_TOL * width. evaluate(s, x, s_x) continues the
+    solution x at s_x to s and returns (its solution, good?, phi); phi, > 0 when not good, is only used to guess: secant steps, nudged
+    past the root so that the bracket closes from both sides, and bisection whenever two steps have not halved it.
+    Returns (a, x_a, b_unstable); b_unstable False: the last b had no converged solution.
+    """
+    tol, phi_b, slow = S_TOL * width, None, 0
+    while abs(b - a) > tol:
+        w = b - a
+        frac = 0.5
+        if phi_b is not None and phi_a < phi_b and phi_a <= 0.0 < phi_b and slow < 2:
+            nudge = 0.4 * tol / abs(w)
+            frac = min(max(phi_a / (phi_a - phi_b) + (nudge if slow and last_good else -nudge if slow else 0.0), nudge), 1.0 - nudge)
+        s = a + frac * w
+        try:
+            x, last_good, phi = evaluate(s, x_a, a)
+            b_unstable = b_unstable if last_good else True
+        except RuntimeError as e:                # e.g. a cloud discontinuity between a and s: keep a
+            say(f'    no converged solution at {np.exp(s):.5g} bar ({e}): a provisional edge')
+            last_good = b_unstable = False
+            phi = None
+        if last_good:
+            a, x_a, phi_a = s, x, phi
+        else:
+            b, phi_b = s, phi
+        slow = slow + 1 if abs(b - a) > 0.5 * abs(w) else 0
+        if slow > 2:
+            slow = 0
+        say(f'    boundary in [{np.exp(min(a, b)):.5g}, {np.exp(max(a, b)):.5g}] bar')
+    return a, x_a, b_unstable
+
+
 def solve_rcb_pressure(system, lnT0, s0, G_tol=1e-9, newton_max_iter=30, verbose=False):
     """
     Reduced-space solve of   max s  s.t.  G(y; s) = 0,  every (partly) radiative layer stable.
@@ -872,7 +995,9 @@ def solve_rcb_pressure(system, lnT0, s0, G_tol=1e-9, newton_max_iter=30, verbose
     * a level m is *good* if the curve can be followed to it from the deepest good level found so
       far (at most BRACKET_HALVINGS step halvings), its radiative layers are stable, and r in
       layer m is >= 0 (the RCB can enter layer m: there nabla - grad_ad = -f r / (1-f)).
-      A failed continuation counts as too deep;
+      A level where no solve converges is unknown, not too deep: it bounds the search only
+      provisionally, and is retried from the level above it (see UNKNOWN_SKIP) before the RCB is
+      placed against it;
     * bisect on m between the start and the deepest level. Every trial starts from a good,
       feasible point. This assumes a single change from good to not good;
     * with good level lo and bad level lo + 1: if lo + 1 is stable (so r < 0 in its next layer)
@@ -881,23 +1006,42 @@ def solve_rcb_pressure(system, lnT0, s0, G_tol=1e-9, newton_max_iter=30, verbose
 
     Trial levels are only solved to |G| < WALK_TOL; a level is re-solved to G_tol when the
     quantity that decides it is within MARGIN_FACTOR * WALK_TOL of zero. The returned point is
-    always solved to G_tol. Returns (lnT, s, info); info['bracket'] lists the trials' verdicts.
+    always solved to G_tol; if that reverses its level's verdict, the search goes on from there (at most
+    MAX_FLIPS times). Returns (lnT, s, info); info['bracket'] lists the trials' verdicts.
+    info['unresolved'] is the pressure range (bar) the RCB could not be placed in, if the search ended
+    against a level that never converged and the answer is not consistent in every layer; else None.
     """
     lnP, N = system.lnP, system.N
-    stats = dict(newton_solves=0, newton_its=0, tangents=0, halvings=0, refinements=0, path=[], bracket=[])
+    stats = dict(newton_solves=0, newton_its=0, tangents=0, halvings=0, refinements=0, flips=0, path=[], bracket=[])
     system.verbose = verbose
     say = (lambda *a: print(*a, flush=True)) if verbose else (lambda *a: None)
 
+    last = dict(pinned=False, near=False)
+
     def newton_at(s, lnT_guess, tol):
         stats['newton_solves'] += 1
+        last['pinned'] = False
+        system.near_ok = tol == WALK_TOL and TRIAL_FACTOR == 1.0
         try:
             lnT, info = system.solve(s, lnT_guess, tol=(TRIAL_FACTOR if tol == WALK_TOL else 0.1) * tol,
                                      max_iter=newton_max_iter, broyden=True)
         except ArithmeticError as e:        # e.g. virga's Kzz at an absurd trial T: a failed solve
             say(f'    solve at P_rcb = {np.exp(s):.4g} bar failed ({type(e).__name__}: {e})')
             return np.asarray(lnT_guess, dtype=float), np.inf
+        finally:
+            system.near_ok = False
         stats['newton_its'] += info['iterations']
-        return lnT, info['max_abs_G']
+        last['near'] = info.get('near', False)
+        last['pinned'] = info.get('stalled') == 'pinned at the T bounds'
+        return lnT, info['max_abs_G'] / (NEAR_FACTOR if last['near'] else 1.0)     # against the tolerance it was accepted at
+
+    def cold_solve(s):
+        """Solve at s from the start profile, which may be far from the answer (e.g. cloudless)."""
+        system.cold_start = True
+        try:
+            return newton_at(s, np.asarray(lnT0, dtype=float), WALK_TOL)
+        finally:
+            system.cold_start = False
 
     def move(lnT, s_from, s_to, tol, depth=0, halvings=MAX_HALVINGS):
         """Follow the curve from (lnT, s_from) to s_to, solving to |G| < tol."""
@@ -916,114 +1060,214 @@ def solve_rcb_pressure(system, lnT0, s0, G_tol=1e-9, newton_max_iter=30, verbose
     def level(k, lnT):
         """State at grid level k; re-solve to G_tol if a decision there is marginal."""
         h_rad, _, r = _rcb_state(system, lnT, lnP[k])
-        if min(abs(h_rad), abs(r[k + 1])) < MARGIN_FACTOR * WALK_TOL:
+        if min(abs(h_rad), abs(r[k + 1])) < MARGIN_FACTOR * WALK_TOL * (NEAR_FACTOR if last['near'] else 1.0):
             lnT, G = newton_at(lnP[k], lnT, G_tol)
             stats['refinements'] += 1
             if G >= G_tol:
                 raise RuntimeError(f'Newton failed refining level {k} (|G|={G:.1e})')
             h_rad, _, r = _rcb_state(system, lnT, lnP[k])
         stats['path'].append((k, h_rad, float(r[k + 1])))
+        r_at[k] = r
         say(f'    level {k} (P = {np.exp(lnP[k]):.4g} bar): max(nabla - nabla_ad) in the radiative zone '
             f'{h_rad:+.2e} ({"stable" if h_rad <= 0 else "UNSTABLE"}), r in the next layer {r[k + 1]:+.2e}, '
             f'min/max T {np.exp(lnT).min():.0f}/{np.exp(lnT).max():.0f} K')
         return lnT, h_rad, r
 
+    r_at, culprit = {}, {}               # for _guess_level: r at each level's solution; the shallowest unstable layer's top
     k = int(np.clip(np.argmin(np.abs(lnP - s0)), 1, N - 2))
     say(f'  RCB search: starting at level {k} (P = {np.exp(lnP[k]):.4g} bar); {N} levels, '
         f'{np.exp(lnP[0]):.3g}-{np.exp(lnP[-1]):.3g} bar')
     k_req = k
-    lnT, G = newton_at(lnP[k], np.asarray(lnT0, dtype=float), WALK_TOL)
+    lnT, G = cold_solve(lnP[k])
     while G >= WALK_TOL:                 # too shallow for this start: an adiabat from here overshoots
         if k >= N - 2:
             raise RuntimeError(f'Newton failed at every starting level from {k_req} down (|G|={G:.1e})')
         k_old, k = k, min(k + START_STEP, N - 2)
         say(f'  Newton failed at the starting level {k_old} (|G|={G:.1e}): starting deeper, at level {k} '
             f'(P = {np.exp(lnP[k]):.4g} bar)')
-        lnT, G = newton_at(lnP[k], np.asarray(lnT0, dtype=float), WALK_TOL)
+        lnT, G = cold_solve(lnP[k])
     lnT, h_rad, r = level(k, lnT)
-    while h_rad > 0:                     # unstable start: move up until the radiative layers are stable
-        if k <= 1:
-            raise RuntimeError('no stable RCB found above the start')
-        say(f'  radiative zone unstable at level {k}: moving the RCB up one level')
-        lnT = move(lnT, lnP[k], lnP[k - 1], WALK_TOL)
-        k -= 1
-        lnT, h_rad, r = level(k, lnT)
+
+    def climb(k, lnT, h_rad, r):
+        """From an unstable level, move up until the radiative layers are stable."""
+        while h_rad > 0:
+            if k <= 1:
+                raise RuntimeError('no stable RCB found above the start')
+            say(f'  radiative zone unstable at level {k}: moving the RCB up one level')
+            lnT = move(lnT, lnP[k], lnP[k - 1], WALK_TOL)
+            k -= 1
+            lnT, h_rad, r = level(k, lnT)
+        return k, lnT, r
+
+    k, lnT, r = climb(k, lnT, h_rad, r)
+
+    def attempt(m, direct=True):
+        """Verdict at level m, continued from lo: 'good', 'r<0', 'too deep' or 'unknown'; and lnT there."""
+        lnT_m = None
+        try:
+            lnT_m, h_m, r_m = level(m, move(lnT_lo, lnP[lo], lnP[m], WALK_TOL, halvings=BRACKET_HALVINGS))
+        except RuntimeError as e:
+            lnT_m = None
+            if direct:
+                # the path from lo can cross a jump the continuation cannot follow (a cloud base moving
+                # through a level); the start profile may lie on the far side of it: solve there directly
+                say(f'    continuation to level {m} failed ({e}); solving there from the start profile')
+                lnT_d, G_d = cold_solve(lnP[m])
+                if G_d < WALK_TOL:
+                    try:
+                        lnT_m, h_m, r_m = level(m, lnT_d)
+                    except RuntimeError as e2:
+                        say(f'    {e2}')
+                else:
+                    say(f'    no solution at level {m} from the start profile either (|G|={G_d:.1e})')
+            else:
+                say(f'    continuation to level {m} failed ({e})')
+        if lnT_m is None:
+            verdict = 'unknown'
+            stats['path'].append((m, np.nan, np.nan))
+        else:
+            verdict = 'too deep' if h_m > 0 else ('good' if r_m[m + 1] >= 0.0 else 'r<0')
+            if h_m > 0:
+                d_m, f_m, _ = system.stability(lnT_m, lnP[m])
+                culprit[m] = int(np.flatnonzero((f_m >= 1.0) & (d_m > 0.0))[0])
+        stats['bracket'].append((m, verdict))
+        say(f'  level {m}: ' + {'good': 'good (stable, r >= 0): the RCB is at or below it',
+                                'r<0': 'stable but r < 0 below it: the RCB is above it',
+                                'too deep': 'too deep (unstable radiative layer)',
+                                'unknown': 'unknown (no converged solution): a provisional edge'}[verdict])
+        return verdict, lnT_m
 
     # bisect on the level: good(m) = continuation converges, stable, r[m+1] >= 0
-    lo, lnT_lo, hi, hi_state = k, lnT, N - 1, None      # hi = N - 1: sentinel, never evaluated
+    lo, lnT_lo = k, lnT
+    edges = [(N - 1, None, None)]        # (level, verdict, lnT) of the deep ends so far; N - 1: sentinel, never evaluated
+    tried_from = {}
     s_star = lnP[lo] if r[lo + 1] < 0.0 else None
     if s_star is not None:
         say(f'  r < 0 just below the starting level: the RCB stays at level {lo}')
-    while s_star is None and hi - lo > 1:
-        m = (lo + hi) // 2
-        say(f'  bracket [{lo}, {hi}]: trying level {m} (P = {np.exp(lnP[m]):.4g} bar)')
-        try:
-            lnT_m, h_m, r_m = level(m, move(lnT_lo, lnP[lo], lnP[m], WALK_TOL, halvings=BRACKET_HALVINGS))
-            is_stable = h_m <= 0
-            good = is_stable and r_m[m + 1] >= 0.0
-        except RuntimeError as e:
-            # the path from lo can cross a jump the continuation cannot follow (a cloud base moving
-            # through a level); the start profile may lie on the far side of it: solve there directly
-            say(f'    continuation to level {m} failed ({e}); solving there from the start profile')
-            lnT_d, G_d = newton_at(lnP[m], np.asarray(lnT0, dtype=float), WALK_TOL)
-            if G_d < WALK_TOL:
-                lnT_m, h_m, r_m = level(m, lnT_d)
-                is_stable = h_m <= 0
-                good = is_stable and r_m[m + 1] >= 0.0
-            else:
-                is_stable = good = False
-                lnT_m = None
-                stats['path'].append((m, np.nan, np.nan))
-                say(f'    no solution at level {m} from the start profile either (|G|={G_d:.1e})')
-        stats['bracket'].append((m, 'good' if good else ('r<0' if is_stable else 'too deep')))
-        say(f'  level {m}: ' + ('good (stable, r >= 0): the RCB is at or below it' if good else
-                                ('stable but r < 0 below it: the RCB is above it' if is_stable else
-                                 'too deep (unstable radiative layer or no converged solution)')))
-        if good:
-            lo, lnT_lo = m, lnT_m
-        else:
-            hi, hi_state = m, (is_stable, lnT_m)
-    where = 'level (next layer would need negative convective flux)'
-    if s_star is not None:
-        pass
-    elif hi_state is None:
-        s_star, lnT, where = lnP[lo], lnT_lo, 'bottom of the grid'
-    elif hi_state[0]:                    # level hi is stable, but its next layer has r < 0
-        s_star, lnT = lnP[hi], hi_state[1]
-    else:                                # a radiative layer reaches the adiabat inside layer lo
-        a, b = lnP[lo], lnP[lo + 1]
-        say(f'  the RCB is inside layer {lo}: bisecting in ln P between {np.exp(a):.4g} and {np.exp(b):.4g} bar')
-        lnT, _ = newton_at(a, lnT_lo, G_tol)
-        while b - a > S_TOL * (lnP[lo + 1] - lnP[lo]):
-            mid = 0.5 * (a + b)
-            try:
-                lnT_mid = move(lnT, a, mid, G_tol)
-                h_rad_m, h_part_m, _ = _rcb_state(system, lnT_mid, mid)
-                ok = h_rad_m <= 0 and h_part_m <= 0
-            except RuntimeError as e:        # e.g. a cloud discontinuity between a and mid: keep a
-                say(f'    no converged solution at {np.exp(mid):.5g} bar ({e}): treating it as unstable')
-                ok = False
-            if ok:
-                a, lnT = mid, lnT_mid
-            else:
-                b = mid
-            say(f'    P_rcb in [{np.exp(a):.5g}, {np.exp(b):.5g}] bar')
-        s_star, where = a, 'inside a layer (a radiative layer reaches the adiabat)'
+    while True:                          # until the answer's verdict holds at full accuracy
+        beyond = None                        # the first level past an unknown edge that converged, if too deep
+        n_bad = 0                                # bad levels in a row (_guess_level)
+        while s_star is None:
+            while edges[-1][0] - lo > 1:
+                m = _guess_level(lo, edges[-1][0], 1, r_at[lo], True, (edges[-1][1], culprit.get(edges[-1][0]), n_bad) if edges[-1][1] else None)
+                say(f'  bracket [{lo}, {edges[-1][0]}]: trying level {m} (P = {np.exp(lnP[m]):.4g} bar)')
+                verdict, lnT_m = attempt(m)
+                tried_from[m] = lo
+                if verdict == 'good':
+                    lo, lnT_lo = m, lnT_m
+                    n_bad = 0
+                else:
+                    edges.append((m, verdict, lnT_m))
+                    n_bad += 1
+            hi = m = edges[-1][0]
+            if edges[-1][1] != 'unknown':
+                break
+            # the RCB would be placed against a level that never converged: retry it from next door
+            say(f'  level {hi} is the edge of the bracket but never converged: retrying it from level {lo}')
+            verdict = 'unknown'
+            if tried_from[hi] != lo:
+                verdict, lnT_m = attempt(hi, direct=False)
+                tried_from[hi] = lo
+            if verdict == 'unknown' and not last['pinned'] and getattr(system.fr, 'clouds', None) is not None:
+                say(f'  level {hi}: retrying with the step limit scaled by {RETRY_LIMIT}')
+                system.limit_scale = RETRY_LIMIT
+                try:
+                    verdict, lnT_m = attempt(hi, direct=False)
+                finally:
+                    system.limit_scale = 1.0
+            if verdict == 'unknown':
+                for m in range(hi + 1, min(hi + 1 + UNKNOWN_SKIP, edges[-2][0])):
+                    say(f'  level {hi} still has no solution: trying level {m} beyond it')
+                    verdict, lnT_m = attempt(m, direct=False)
+                    if verdict != 'unknown':
+                        break
+            if verdict == 'unknown' and len(edges) > 1 and edges[-2][1] == 'r<0':
+                edges.pop()                  # nothing nearer converges, but this deeper level is already known to be an answer
+                say(f'  level {hi} skipped: level {edges[-1][0]} is stable, with r < 0 in its next layer')
+                break
+            if verdict == 'good':            # past it: reopen the bracket to the next deeper edge
+                lo, lnT_lo = m, lnT_m
+                edges.pop()
+                continue
+            if verdict == 'r<0' or (verdict == 'too deep' and m == hi):
+                edges[-1] = (m, verdict, lnT_m)
+            elif verdict == 'too deep':
+                beyond = m
+            break
+        unresolved = None
+        where = 'level (next layer would need negative convective flux)'
+        if s_star is not None:
+            pass
+        elif edges[-1][1] is None:
+            s_star, lnT, where = lnP[lo], lnT_lo, 'bottom of the grid'
+        elif edges[-1][1] == 'r<0':          # this level is stable, but its next layer has r < 0
+            s_star, lnT = lnP[edges[-1][0]], edges[-1][2]
+        else:                                # a radiative layer reaches the adiabat inside layer lo
+            a, b = lnP[lo], lnP[lo + 1]
+            say(f'  the RCB is inside layer {lo}: bisecting in ln P between {np.exp(a):.4g} and {np.exp(b):.4g} bar')
+            b_unstable = edges[-1][1] == 'too deep'          # False: b only failed to converge
+            lnT, _ = newton_at(a, lnT_lo, G_tol)
 
-    # the answer is always solved to G_tol (and its decision re-checked there)
-    say(f'  final solve at P_rcb = {np.exp(s_star):.5g} bar to max|G| < {G_tol:.0e}')
-    lnT_star, G = newton_at(s_star, lnT, G_tol)
-    if G >= G_tol:
-        raise RuntimeError(f'final Newton solve failed at s = {s_star:.5f} (|G|={G:.1e})')
-    if where.startswith('level'):
+            def inside(s, x, s_x):
+                x = move(x, s_x, s, G_tol)
+                h_r, h_p, r_s = _rcb_state(system, x, s)
+                return x, h_r <= 0 and h_p <= 0, max(h_r, -r_s[lo + 1])
+            h_a, _, r_a = _rcb_state(system, lnT, a)
+            a, lnT, b_unstable = _root_in_layer(a, lnT, max(h_a, -r_a[lo + 1]), b, b - a, inside, b_unstable, say)
+            s_star, where = a, 'inside a layer (a radiative layer reaches the adiabat)'
+            if not b_unstable:
+                where = 'inside a layer (no converged solution just below it)'
+                unresolved = (float(np.exp(a)), float(np.exp(lnP[lo + 1] if beyond is None else lnP[beyond])))
+
+        # the answer is always solved to G_tol (and its decision re-checked there)
+        say(f'  final solve at P_rcb = {np.exp(s_star):.5g} bar to max|G| < {G_tol:.0e}')
+        lnT_star, G = newton_at(s_star, lnT, G_tol)
+        if G >= G_tol and getattr(system.fr, 'clouds', None) is not None:
+            say(f'  final solve failed (|G|={G:.1e}): retrying with the step limit scaled by {RETRY_LIMIT}')
+            system.limit_scale = RETRY_LIMIT
+            try:
+                lnT_star, G = newton_at(s_star, lnT, G_tol)
+            finally:
+                system.limit_scale = 1.0
+        if G >= G_tol:
+            raise RuntimeError(f'final Newton solve failed at s = {s_star:.5f} (|G|={G:.1e})')
+        if not where.startswith('level'):
+            break
         h_rad, _, r = _rcb_state(system, lnT_star, s_star)
         kk = int(np.argmin(np.abs(lnP - s_star)))
-        if h_rad > 0 or r[kk + 1] >= 0:
-            raise RuntimeError(f'decision at level {kk} flipped at full accuracy '
-                               f'(stab {h_rad:+.1e}, r {r[kk + 1]:+.1e}); lower WALK_TOL')
+        if h_rad <= 0 and r[kk + 1] < 0:
+            break
+        # the trial solve's verdict does not hold at full accuracy (e.g. it stopped on a jump of the cloud, where the
+        # exact residual is far above WALK_TOL): take the accurate one and go on searching from there
+        stats['flips'] += 1
+        say(f'  the decision at level {kk} flipped at full accuracy (stability {h_rad:+.1e}, r in the next layer {r[kk + 1]:+.1e})')
+        if stats['flips'] > MAX_FLIPS:
+            raise RuntimeError(f'decision at level {kk} flipped at full accuracy (stab {h_rad:+.1e}, r {r[kk + 1]:+.1e}), '
+                               f'after {MAX_FLIPS} earlier flips; lower WALK_TOL')
+        if edges[-1][0] == kk:
+            edges.pop()
+        if h_rad <= 0:                       # good after all: the RCB is at or below it
+            stats['bracket'].append((kk, 'good'))
+            lo, lnT_lo, s_star = kk, lnT_star, None
+            r_at[kk] = r
+            continue
+        stats['bracket'].append((kk, 'too deep'))
+        edges.append((kk, 'too deep', lnT_star))
+        s_star = None
+        if lo == kk:                         # the starting level itself: find a stable one above it
+            lo, lnT_lo, r = climb(kk, lnT_star, h_rad, r)
+            edges[-1] = (lo + 1, 'too deep', None)
+            if r[lo + 1] < 0.0:
+                s_star, lnT = lnP[lo], lnT_lo
     i = int(np.clip(np.searchsorted(lnP, s_star, side='right') - 1, 0, N - 2))
     f = float(radiative_fraction(s_star, lnP)[0][i])
-    info = dict(stats, s=float(s_star), P_rcb=float(np.exp(s_star)), rcb_layer=i, f=f, limited_by=where,
+    if unresolved is not None:
+        d, ff, r = system.stability(lnT_star, s_star)
+        if _consistent(d, ff, r):
+            unresolved = None                # every layer is consistent: a solution however it was found
+        else:
+            say(f'  RCB UNRESOLVED between {unresolved[0]:.4g} and {unresolved[1]:.4g} bar')
+    info = dict(stats, unresolved=unresolved, s=float(s_star), P_rcb=float(np.exp(s_star)), rcb_layer=i, f=f, limited_by=where,
                 max_abs_G=float(np.max(np.abs(system.residual(lnT_star, s_star)))))
     if verbose:
         print(f'  RCB at P = {info["P_rcb"]:.5g} bar (layer {i}, f = {f:.3f}; {where}); '
@@ -1395,6 +1639,8 @@ class CoupledFluxResidual:
         fr = self._at(np.asarray(T0, dtype=float))
         self.pressure, self.nlevel = fr.pressure, fr.nlevel
 
+    _kzz_flux, n_kzz_flux = None, 0            # the clear-sky flux Jacobian kept for Kzz's tangent (KZZ_FLUX_LAG)
+
     def set_rcb_layer(self, k):
         """
         The solver's current RCB layer, or with fixed zones PICASO's nstr as a tuple; the clouds'
@@ -1568,10 +1814,15 @@ class CoupledFluxResidual:
         N = len(v)
         I = np.eye(N)
         dclear = self.optical_derivatives(v)
-        if KZZ_FLUX_TANGENT:
+        kept = self._kzz_flux
+        if KZZ_FLUX_TANGENT and kept is not None and np.max(np.abs(np.log(v / kept[0]))) <= KZZ_FLUX_LAG:
+            Jlev_c, Jmid_c = kept[1:]
+        elif KZZ_FLUX_TANGENT:
+            self.n_kzz_flux += 1
             Jlev_c, Jmid_c = thermal_flux_jacobian_full(clear.Atmosphere, clear.OpacityWEd, clear.OpacityNoEd,
                                                         clear.ScatteringPhase, clear.Disco, clear.Opagrid,
                                                         *dclear, T=v)
+            self._kzz_flux = (v.copy(), Jlev_c, Jmid_c)
         else:                               # Kzz's convective-flux term left out of its tangent
             Jlev_c, Jmid_c = np.zeros((N, N)), np.zeros((len(a['Fmid']), N))
         A = clear.Atmosphere
@@ -1721,7 +1972,7 @@ def solve_rce(bundle, opacityclass, T0, rcb_level0, adiabat, G_tol=1e-7, newton_
                 'tangents', 'halvings')
     if verbose:
         wall = time.perf_counter() - t0
-        print(f'solve_rce: {"CONVERGED" if info["max_abs_G"] < G_tol else "NOT CONVERGED"} '
+        print(f'solve_rce: {"NOT CONVERGED" if info["max_abs_G"] >= G_tol else "RCB UNRESOLVED" if info["unresolved"] else "CONVERGED"} '
               f'(max|G| {info["max_abs_G"]:.1e}) in {wall:.1f} s: {system.n_jac} Jacobians ({system.n_jac_reused} more reused), '
               f'{system.n_flux} residuals, {fr.n_rebuilds} chemistry rebuilds'
               + (f'; clouds: {clouds.n_calls} exact evaluations ({clouds.engine}, {clouds.time:.1f} s), '
@@ -1730,7 +1981,8 @@ def solve_rce(bundle, opacityclass, T0, rcb_level0, adiabat, G_tol=1e-7, newton_
                  f'{clouds.jac_time:.1f} s in all' if clouds is not None else ''),
               flush=True)
     return dict({k: info[k] for k in keys}, **extra, temperature=np.exp(lnT), pressure=system.P, s=s,
-                converged=info['max_abs_G'] < G_tol, flux_calls=system.n_flux, jacobians=system.n_jac,
+                converged=info['max_abs_G'] < G_tol and not info['unresolved'], rcb_unresolved=info['unresolved'],
+                flux_calls=system.n_flux, jacobians=system.n_jac,
                 discontinuities=system.discontinuities,
                 chemistry_rebuilds=fr.n_rebuilds, wall=time.perf_counter() - t0,
                 cloud_updates=clouds.n_calls if clouds is not None else 0,
@@ -1925,15 +2177,22 @@ def _bracket_boundary(system, slot, k0, lnT0, k_good_lim, k_bad_lim, region, G_t
     converges, the radiative layers in `region` (a layer mask: the ones this boundary answers for)
     are stable, and the layer it would enter next has r >= 0. From a good k0 it searches toward
     k_bad_lim; from an unstable k0, toward k_good_lim; a stable k0 whose next layer has r < 0 stays.
+    A level that does not converge is only a provisional edge, retried as in solve_rcb_pressure; if the
+    boundary still ends against one, stats['unresolved'][slot] holds the pressure range (else None).
     The final step is solve_rcb_pressure's: an exact level, or bisection in s inside the layer.
     Returns (s, lnT, how) with how in 'level', 'inside a layer', 'limit', 'collapsed'.
     """
     lnP = system.lnP
     system.moving = slot
     step = 1 if k_bad_lim > k_good_lim else -1
-    solved = {k0: lnT0}
+    culprit = {}
+    solved, near = {k0: lnT0}, set()             # near: levels accepted by NEAR_FACTOR only
+    last = dict(pinned=False, near=False)
+    stats['unresolved'][slot] = None
 
     def newton_at(s, guess, tol):
+        last['pinned'] = False
+        system.near_ok = tol == WALK_TOL and TRIAL_FACTOR == 1.0
         try:
             lnT, info = system.solve(s, guess, tol=(TRIAL_FACTOR if tol == WALK_TOL else 0.1) * tol,
                                      max_iter=newton_max_iter, broyden=True)
@@ -1941,9 +2200,13 @@ def _bracket_boundary(system, slot, k0, lnT0, k_good_lim, k_bad_lim, region, G_t
             stats['newton_solves'] += 1
             say(f'    trial at s={s:.5f} failed ({type(e).__name__}: {e})')
             return np.asarray(guess, dtype=float), np.inf
+        finally:
+            system.near_ok = False
         stats['newton_solves'] += 1
+        last['near'] = info.get('near', False)
         stats['newton_its'] += info['iterations']
-        return lnT, info['max_abs_G']
+        last['pinned'] = info.get('stalled') == 'pinned at the T bounds'
+        return lnT, info['max_abs_G'] / (NEAR_FACTOR if last['near'] else 1.0)     # against the tolerance it was accepted at
 
     def move(lnT, s_from, s_to, tol, depth=0):
         pred = system.clip(lnT + (s_to - s_from) * system.tangent(lnT, s_from))
@@ -1959,7 +2222,11 @@ def _bracket_boundary(system, slot, k0, lnT0, k_good_lim, k_bad_lim, region, G_t
     def at(m):
         if m not in solved:
             k = min(solved, key=lambda q: abs(q - m))
+            last['near'] = False
             solved[m] = move(solved[k], lnP[k], lnP[m], WALK_TOL)
+            near.discard(m)
+            if last['near']:
+                near.add(m)
         return solved[m]
 
     def judge(m, lnT, s=None):
@@ -1968,6 +2235,8 @@ def _bracket_boundary(system, slot, k0, lnT0, k_good_lim, k_bad_lim, region, G_t
         sel = region & (f > 0.0)
         h = float(np.max(d[sel])) if sel.any() else -np.inf
         judge.where = int(np.flatnonzero(sel)[np.argmax(d[sel])]) if sel.any() else -1
+        at_fault = np.flatnonzero(sel & (d > 0.0))      # the level that turns all of these convective, for _guess_level
+        judge.culprit = None if at_fault.size == 0 else int(at_fault[0] if step > 0 else at_fault[-1] + 1)
         nl = m if step > 0 else m - 1              # the layer the boundary enters next
         r_next = float(r[nl + 1]) if 0 <= nl < system.N - 1 else -np.inf
         return h <= 0, h, r_next
@@ -1976,51 +2245,101 @@ def _bracket_boundary(system, slot, k0, lnT0, k_good_lim, k_bad_lim, region, G_t
         try:
             lnT_m = at(m)
             stable, h, r_next = judge(m, lnT_m)
+            if m in near and min(abs(h), abs(r_next)) < MARGIN_FACTOR * WALK_TOL * NEAR_FACTOR:
+                raise RuntimeError(f'only nearly converged, and the decision is marginal (h {h:+.1e}, r {r_next:+.1e})')
             verdict = 'good' if stable and r_next >= 0 else ('r<0' if stable else 'unstable')
+            culprit[m] = judge.culprit
             say(f'    s{slot + 1} at level {m} (P = {np.exp(lnP[m]):.4g} bar): max(nabla - nabla_ad) '
                 f'{h:+.2e} (layer {judge.where}), r in the next layer {r_next:+.2e}: {verdict}')
         except RuntimeError as e:
-            stable, verdict = False, 'failed'
+            verdict = 'failed'
             say(f'    s{slot + 1} at level {m}: continuation failed ({e})')
         stats['bracket'].append((slot, m, verdict))
-        return verdict, stable
+        return verdict
 
-    verdict, stable = trial(k0)
+    verdict = trial(k0)
     if verdict == 'r<0':
         return lnP[k0], lnT0, 'level'
+    edges = [(k_bad_lim, None)]                  # (level, verdict) of the k_bad_lim ends so far
     if verdict == 'good':
-        lo, hi, hi_stable = k0, k_bad_lim, None
+        lo = k0
     else:
-        lo, hi, hi_stable = k_good_lim, k0, stable
-    while abs(hi - lo) > 1:
-        m = (lo + hi) // 2
-        verdict, stable = trial(m)
+        lo = k_good_lim
+        edges.append((k0, verdict))
+    tried_from, beyond = {}, None
+    n_bad = int(verdict != 'good')               # bad levels in a row (_guess_level)
+    while True:
+        while abs(edges[-1][0] - lo) > 1:
+            hi, v_hi = edges[-1]
+            m = _guess_level(lo, hi, step, system.stability(solved[lo], lnP[lo])[2] if v_hi is None else None, False,
+                             None if v_hi is None else (v_hi, culprit.get(hi), n_bad))
+            tried_from[m] = min(solved, key=lambda q: abs(q - m))
+            verdict = trial(m)
+            if verdict == 'good':
+                lo = m
+                n_bad = 0
+            else:
+                edges.append((m, verdict))
+                n_bad += 1
+        hi, verdict = edges[-1]
+        if verdict in ('failed', 'unstable') and lo == k_good_lim and lo not in solved:
+            v_lo = trial(lo)
+            if v_lo != 'good':
+                if v_lo == 'failed':
+                    stats['unresolved'][0] = (float(np.exp(lnP[lo])), float(np.exp(lnP[hi])))
+                return lnP[lo], solved.get(lo), 'collapsed'
+        if verdict != 'failed':
+            break
+        # placed against a level that never converged: retry it from next door
+        say(f'    s{slot + 1}: level {hi} never converged; retrying it from level {lo}')
+        m = hi
+        if tried_from.get(hi) != lo:
+            tried_from[hi] = lo
+            verdict = trial(hi)
+        if verdict == 'failed' and not last['pinned']:
+            system.limit_scale = RETRY_LIMIT
+            try:
+                verdict = trial(hi)
+            finally:
+                system.limit_scale = 1.0
+        if verdict == 'failed':
+            for m in range(hi + step, hi + step * (1 + min(UNKNOWN_SKIP, abs(edges[-2][0] - hi) - 1)), step):
+                verdict = trial(m)
+                if verdict != 'failed':
+                    break
+        if verdict == 'failed' and len(edges) > 1 and edges[-2][1] == 'r<0':
+            edges.pop()                          # nothing nearer converges, but this level is already known to be an answer
+            break
         if verdict == 'good':
             lo = m
-        else:
-            hi, hi_stable = m, stable
-    if hi_stable is None:
+            edges.pop()
+            continue
+        if verdict == 'r<0' or (verdict == 'unstable' and m == hi):
+            edges[-1] = (m, verdict)
+        elif verdict == 'unstable':
+            beyond = m
+        break
+    hi, verdict = edges[-1]
+    if verdict is None:
         return lnP[lo], solved[lo], 'limit'
-    if hi_stable:                                # hi is stable but its next layer has r < 0
+    if verdict == 'r<0':                         # hi is stable but its next layer has r < 0
         return lnP[hi], solved[hi], 'level'
-    if lo == k_good_lim and lo not in solved:
-        verdict, _ = trial(lo)
-        if verdict != 'good':
-            return lnP[lo], solved.get(lo), 'collapsed'
+    b_unstable = verdict == 'unstable'           # False: b only failed to converge
     a, b = lnP[lo], lnP[hi]                      # a radiative layer reaches the adiabat in between
     width = abs(b - a)
     lnT, _ = newton_at(a, solved[lo], G_tol)
-    while abs(b - a) > S_TOL * width:
-        mid = 0.5 * (a + b)
-        try:
-            lnT_mid = move(lnT, a, mid, G_tol)
-            ok = judge(lo, lnT_mid, s=mid)[0]
-        except RuntimeError:
-            ok = False
-        if ok:
-            a, lnT = mid, lnT_mid
-        else:
-            b = mid
+
+    def phi(x, s):
+        d, f, r = system.stability(x, s)
+        full, part = region & (f >= 1.0), region & (f > 0.0) & (f < 1.0)
+        return max(float(np.max(d[full])) if full.any() else -np.inf, float(np.max(-r[1:][part])) if part.any() else -np.inf)
+
+    def inside(s, x, s_x):
+        x = move(x, s_x, s, G_tol)
+        return x, judge(lo, x, s=s)[0], phi(x, s)
+    a, lnT, b_unstable = _root_in_layer(a, lnT, phi(lnT, a), b, width, inside, b_unstable, lambda *q: None)
+    if not b_unstable:
+        stats['unresolved'][slot] = (float(np.exp(a)), float(np.exp(lnP[hi if beyond is None else beyond])))
     return a, lnT, 'inside a layer'
 
 
@@ -2112,9 +2431,10 @@ def solve_rcb_two_zones(system, lnT0, s0, G_tol=1e-9, newton_max_iter=30, verbos
        settle above a cloud); if one exists, the RCB bracket is re-run from it, and the answer is
        one zone if it is consistent;
     3. otherwise open a one-layer window at the layer with the largest r (s2 = ln P[j],
-       s3 = ln P[j+1]) and require it to be stable;
+       s3 = ln P[j+1]) and require that layer to be stable;
     4. place s3 (deeper) and s2 (shallower) in turn with _bracket_boundary until neither moves (at
-       most TWO_ZONE_ROUNDS rounds); s1 stays where step 1 put it. The boundaries are coupled:
+       most TWO_ZONE_ROUNDS rounds); s1 stays where step 1 put it, unless the window makes the
+       radiative zone above it unstable: then it is placed again, with the window open. The boundaries are coupled:
        moving s2 up warms the bottom of the window. So each answers only for the radiative layers
        on its own side of the window's middle (s2: below s1) and may move back if they go
        unstable; the radiative zone above s1 is checked in the final consistency report;
@@ -2130,7 +2450,7 @@ def solve_rcb_two_zones(system, lnT0, s0, G_tol=1e-9, newton_max_iter=30, verbos
     """
     say = (lambda *a: print(*a, flush=True)) if verbose else (lambda *a: None)
     lnP, N = system.lnP, system.N
-    stats = dict(newton_solves=0, newton_its=0, tangents=0, bracket=[], rounds=0)
+    stats = dict(newton_solves=0, newton_its=0, tangents=0, bracket=[], rounds=0, unresolved={})
     system.set_window(None)
     lnT, s1, info1 = solve_rcb_pressure(system, lnT0, s0, G_tol=G_tol, newton_max_iter=newton_max_iter,
                                         verbose=verbose)
@@ -2138,6 +2458,7 @@ def solve_rcb_two_zones(system, lnT0, s0, G_tol=1e-9, newton_max_iter=30, verbos
         stats[k] += info1[k]
     stats['bracket'] += [(0, m, v) for m, v in info1['bracket']]
     stats['step1'] = dict(s1=float(s1), lnT=lnT.copy())
+    stats['unresolved'][0] = info1['unresolved']
 
     def finish(lnT, bounds, note):
         one = bounds[1] >= bounds[2] or bounds[1] <= bounds[0]
@@ -2147,14 +2468,20 @@ def solve_rcb_two_zones(system, lnT0, s0, G_tol=1e-9, newton_max_iter=30, verbos
         else:
             system.set_window(bounds, moving=0)
         s = bounds[0]
-        lnT, inf = system.solve(s, lnT, tol=0.1 * G_tol, max_iter=newton_max_iter, broyden=True)
-        stats['newton_solves'] += 1
+        lnT, inf, n = _solve_or_retry(system, s, lnT, 0.1 * G_tol, newton_max_iter)
+        stats['newton_solves'] += n
         d, f, r = system.stability(lnT, s)
         conv, rad = f <= 0.0, f >= 1.0
         max_r = float(np.max(r[1:][conv])) if conv.any() else -np.inf
         max_d = float(np.max(d[rad])) if rad.any() else -np.inf
         nstr = (0, _level_of(lnP, s), N - 2, 0, 0, 0) if one else system.window_nstr(s)
-        out = dict(stats, nstr=tuple(int(k) for k in nstr), note=note, max_abs_G=inf['max_abs_G'],
+        # a boundary placed against a level that never converged is only reported if the answer is not consistent
+        slots = (0, 1, 2) if not one else ((2,) if 'merged' in note or 'vanished' in note else (0,))
+        ranges = [stats['unresolved'].get(k) for k in slots]
+        ranges = [] if _consistent(d, f, r) else [u for u in ranges if u is not None]
+        if ranges:
+            note += '; UNRESOLVED: no converged solution in ' + ', '.join(f'{min(u):.4g}-{max(u):.4g} bar' for u in ranges)
+        out = dict(stats, unresolved=ranges or None, nstr=tuple(int(k) for k in nstr), note=note, max_abs_G=inf['max_abs_G'],
                    max_r_conv=max_r, max_dnabla_rad=max_d, bounds=tuple(float(b) for b in bounds),
                    two_zones=not one)
         system.set_window(None)
@@ -2179,24 +2506,69 @@ def solve_rcb_two_zones(system, lnT0, s0, G_tol=1e-9, newton_max_iter=30, verbos
         _, f_d, r_d = system.stability(lnT_d, s_d)
         conv_d = np.flatnonzero(f_d <= 0.0)
         if conv_d.size == 0 or np.max(r_d[conv_d + 1]) <= 0.0:
+            stats['unresolved'][0] = info_d['unresolved']
             return finish(lnT_d, (s_d, s_d, s_d), 'one zone (deep RCB, below the cloud)')
         say(f'  the re-run RCB at {np.exp(s_d):.4g} bar leaves r > 0 again: back to step 1\'s answer')
     j = int(conv[np.argmax(r[conv + 1])])
     say(f'  window: layer {j} (P = {np.exp(lnP[j]):.4g} bar) has r = {r[j + 1]:+.2e} under the convective '
         f'zone: opening a radiative layer there')
     system.set_window([s1, lnP[j], lnP[j + 1]], moving=2)
-    lnT, inf = system.solve(lnP[j + 1], lnT, tol=0.1 * WALK_TOL, max_iter=newton_max_iter, broyden=True)
-    stats['newton_solves'] += 1
-    h_rad, h_part, _ = _rcb_state(system, lnT, lnP[j + 1])
-    if inf['max_abs_G'] >= WALK_TOL or max(h_rad, h_part) > 0:
-        say(f'  the one-layer window is not stable (max(nabla - nabla_ad) {max(h_rad, h_part):+.2e}): one zone')
+    lnT, inf, n = _solve_or_retry(system, lnP[j + 1], lnT, 0.1 * WALK_TOL, newton_max_iter)
+    stats['newton_solves'] += n
+    if inf['max_abs_G'] >= WALK_TOL:
+        say('  the one-layer window has no converged solution: one zone')
         system.set_window(None)
+        stats['unresolved'][0] = (float(np.exp(lnP[j])), float(np.exp(lnP[j + 1])))
+        return finish(stats['step1']['lnT'], (s1, s1, s1), 'one zone (the window seed did not converge)')
+    layers = np.arange(N - 1)
+
+    def unstable_above(lnT):
+        """max(nabla - grad_ad) over the radiative zone above s1, with the window in place."""
+        d, f, _ = system.stability(lnT, system.window[system.moving])
+        sel = (f > 0.0) & (layers < _level_of(lnP, system.window[1]))
+        return float(np.max(d[sel])) if sel.any() else -np.inf
+
+    def raise_s1(lnT):
+        """The window can tip the radiative zone above s1 over the adiabat: place s1 again (usually shallower)."""
+        k1, k2 = _level_of(lnP, system.window[0]), _level_of(lnP, system.window[1])
+        say(f'  with the window open, the radiative zone above s1 is unstable ({unstable_above(lnT):+.2e}): placing s1 again')
+        keep = system.window[0]
+        for span in (2, 4, 8, 16):
+            k_lim = max(k1 - span, 1)
+            try:
+                system.moving = 0
+                lnT_k, inf_k, n = _solve_or_retry(system, lnP[k1], lnT, 0.1 * WALK_TOL, newton_max_iter)
+                stats['newton_solves'] += n
+                if inf_k['max_abs_G'] >= WALK_TOL:
+                    break
+                s, lnT_s, how = _bracket_boundary(system, 0, k1, lnT_k, k_lim, k2, layers < k2, G_tol, newton_max_iter, say, stats)
+            except (RuntimeError, ArithmeticError) as e:
+                say(f'    {e}')
+                break
+            if how != 'collapsed':
+                say(f'  s1 re-placed under the window: {np.exp(keep):.4g} -> {np.exp(s):.4g} bar')
+                system.window[0] = float(s)
+                return lnT_s, True
+            if k_lim == 1:
+                break
+        system.window[0] = keep
+        say('    no stable place for s1 found above it')
+        return lnT, False
+
+    d, f, _ = system.stability(lnT, lnP[j + 1])
+    in_window = (f > 0.0) & (layers >= j)
+    if np.max(d[in_window]) > 0:
+        say(f'  the one-layer window is not stable (max(nabla - nabla_ad) {np.max(d[in_window]):+.2e}): one zone')
+        system.set_window(None)
+        stats['unresolved'][0] = (float(np.exp(lnP[j])), float(np.exp(lnP[j + 1])))
         return finish(stats['step1']['lnT'], (s1, s1, s1), 'one zone (the window seed is unstable)')
 
-    layers = np.arange(N - 1)
     note = 'two zones'
+    follow = True                                # until s1 has nowhere stable to go
     for rnd in range(TWO_ZONE_ROUNDS):
         stats['rounds'] = rnd + 1
+        if follow and unstable_above(lnT) > 0:
+            lnT, follow = raise_s1(lnT)
         before = list(system.window)
         s1, s2, s3 = system.window
         k1, k2, k3 = _level_of(lnP, s1), _level_of(lnP, s2), _level_of(lnP, s3)
@@ -2204,8 +2576,8 @@ def solve_rcb_two_zones(system, lnT0, s0, G_tol=1e-9, newton_max_iter=30, verbos
         say(f'  round {rnd + 1}: window {np.exp(s2):.4g}-{np.exp(s3):.4g} bar (levels {k2}-{k3})')
         # bottom of the window: s3; answers for the lower half of the window
         system.moving = 2
-        s3, lnT, how3 = _bracket_boundary(system, 2, k3, system.solve(s3, lnT, tol=0.1 * WALK_TOL,
-                                          max_iter=newton_max_iter, broyden=True)[0],
+        s3, lnT, how3 = _bracket_boundary(system, 2, k3, _solve_or_retry(system, s3, lnT, 0.1 * WALK_TOL,
+                                          newton_max_iter)[0],
                                           k2 + 1, N - 1, layers >= mid, G_tol, newton_max_iter, say, stats)
         system.window[2] = s3
         if how3 == 'collapsed' or s3 <= system.window[1] + 1e-12:
@@ -2231,7 +2603,9 @@ def solve_rcb_two_zones(system, lnT0, s0, G_tol=1e-9, newton_max_iter=30, verbos
         # settled when no boundary changes layer (a boundary refined inside the same layer, or moved
         # back onto that layer's top level, is the same decision; marginal layers near a cloud
         # jump otherwise flip it back and forth)
-        if all(_level_of(lnP, a) == _level_of(lnP, b) for a, b in zip(before, system.window)):
+        # s3 was placed for the s1 and s2 this round began with, and s2 for that s3: if s1 and s2 are still there, s3 stands too
+        if (all(_level_of(lnP, a) == _level_of(lnP, b) for a, b in zip(before[:2], system.window[:2]))
+                and not (follow and unstable_above(lnT) > 0)):
             break
     else:
         note += f'; no fixed point after {TWO_ZONE_ROUNDS} rounds'

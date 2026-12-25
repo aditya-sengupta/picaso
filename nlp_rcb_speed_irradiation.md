@@ -17,7 +17,8 @@ clouds, including the starlight's T-derivative.
 - **Against base PICASO with the faster virga (paired runs):**
   - faster on 6 of the 8 Fig. 3 models, 2-5x on several;
   - 6-14% slower on t1300g316f4 and t900g316f8;
-  - consistent on all 8 (radiative |r| <= 2e-9); PICASO's radiative flux imbalance is
+  - flux-balanced on all 8 (radiative |r| <= 2e-9), but 3 of the 8 keep convective layers with
+    r > 0: t1300 f8 (up to +0.088), t1300 f4 (+0.009) and t900 f4 (+0.008); PICASO's radiative flux imbalance is
     0.002-0.28 at its answers.
 - **Robustness:**
   - a failed trial solve in the two-zone bracket (ZeroDivisionError in `get_kzz`) now counts as
@@ -151,8 +152,8 @@ Removed: benchmarks that no longer apply to the current solver, namely:
 - the pre-fix fsed 2 sweep results;
 - obsolete solver variants' npz files in `figures/cloudy/benchmark`.
 
-The planning docs moved to `plans/`. `nlp_rcb_clouds.md` still refers to some removed files
-(§5, §9, §12).
+The planning docs moved to `plans/`. The notes mark the removed files
+where they mention them.
 
 ## 7. Irradiated planets: starlight in the cloudy residual
 
@@ -265,6 +266,5 @@ Notes:
 - `figures/cloudy/irradiated/*.npz`: the cloudless and cloudy irradiated models.
 
 **Open**
-- `nlp_rcb_clouds.md` refers to removed files.
 - The (Teff, g) cloudy sweep needs rerunning with the current solver.
 - T_int 1800 still touches the T cap in a few trial iterates and needs 87 Jacobians.

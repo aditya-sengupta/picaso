@@ -4,7 +4,7 @@ Status: 2026-12-12, branch `nlp`. Solver as it stands now:
 - bracketing RCB search from level 40;
 - chemistry and opacities recomputed at every T (`CoupledFluxResidual`);
 - full Jacobian, including d(opacity)/dT, with Broyden updates, recomputed whenever a Broyden step fails;
-- iterates capped at 5199.9 K;
+- iterates capped at 5199.9 K (the new solver's own limit; PICASO's is 10,000 K);
 - pandas column inserts removed from PICASO's chemistry/opacity rebuild (see the last section).
 
 The breakdown below was measured before the pandas fix; the section "After the pandas fix" gives the new numbers.
@@ -15,7 +15,7 @@ Setup:
 - Cloudless brown dwarfs in chemical equilibrium, 91 levels.
 - The breakdown below ran the Jacobian kernels on 4 threads. The solver is now single-threaded (the `nblocks` option was removed so that solves can run in parallel, one per core). See "Single-threaded, and solves in parallel" for the current numbers.
 - numba-compiled before timing.
-- Scripts: `scripts/free_rcb/profile_solvers.py`, plus a disjoint breakdown run with cProfile on `solve_rce`.
+- Scripts (removed in commit `bfb5c6d2`, with the others named here except `fast_virga.py`): `scripts/free_rcb/profile_solvers.py`, plus a disjoint breakdown run with cProfile on `solve_rce`.
 - cProfile adds 30–40% overhead (6.95 s → 9.49 s at 1000 K), mostly in the Python-heavy chemistry/opacity rebuilds, so the percentages below somewhat overstate the rebuild share.
 
 ## Totals
@@ -32,7 +32,7 @@ The full test run (`check_shallow_start.py`, `check_cold_start.py`, `benchmark_r
 - 7–12 s from isothermal starts at 0.5–1.5 × Teff;
 - one isothermal start, 2000 K from 3000 K, does not converge.
 
-For scale: PICASO's `climate()` with its finite-difference Jacobian took 142–565 s on the same models from the stored guess (`nlp_rcb_progress.md`, benchmark, measured in an earlier session).
+For scale: PICASO's `climate()` with its finite-difference Jacobian took 142–565 s on the same models from the stored guess (`nlp_rcb_progress.md`, benchmark, measured in an earlier session). Those times include 45–60 s of compilation per solve; without it, 83–507 s ("Full solves" below).
 
 ## Where the time goes
 
@@ -289,7 +289,7 @@ Checks:
 - PICASO's flux residuals and |dT/T| vs the stored run agree to the digits printed.
 - The new solver's T is unchanged to the digits printed.
 
-PICASO's finite-difference Jacobian is one `get_fluxes` per level, so it gains the full 3.2× of the flux kernel. With fused kernels, PICASO analytic is as fast as the new solver at 1000 K, and 2–5× slower on the other models.
+PICASO's finite-difference Jacobian is one `get_fluxes` per radiative level, so it gains the full 3.2× of the flux kernel. With fused kernels, PICASO analytic is as fast as the new solver at 1000 K, and 2–5× slower on the other models.
 
 Earlier PICASO timings in these notes and in `nlp_rcb_progress.md` (142–565 s fd, 65–100 s analytic) include 45–60 s of `t_start` compilation per solve.
 

@@ -16,7 +16,7 @@ Across these jumps, plain Newton enters 2- and 3-cycles, and globalizing on the 
 
 **Detached convective zones** use PICASO's own level-by-level zone search (`find_strat`), with every fixed-zone configuration solved by limited Newton: `solve_rce_zones` (§4).
 
-**Two convective zones from the bracketing solver** (`solve_rce(two_zones=True)`, §7) is now the main mode. It is consistent everywhere: every radiative layer is stable, and every convective layer carries positive convective flux.
+**Two convective zones from the bracketing solver** (`solve_rce(two_zones=True)`, §7) is now the main mode. It aims for a consistent answer (every radiative layer stable, every convective layer with r ≤ 0) but does not guarantee one. If the radiative window it opens is unstable or closes, `solve_rcb_two_zones` returns step 1's single zone even when that has convective layers with r > 0; `solve_rce` still reports `converged`, which refers only to max|G|. Check `max_r_conv` and `max_dnabla_rad`.
 
 **Starts and stops.** Cloudy runs start from our own cloudless solution, not from Diamondback. Limited Newton stops early on real cloud-base cycles, on solves pinned at the T cap, and on solves that stall (§3).
 
@@ -304,7 +304,13 @@ Rerun with these fixes, the 4 failures tested (t1600g3160, t1700g1000, t2000g316
 - Three of the four end on a discontinuity stop. With the cloud recomputed at their final T, radiative |r| is 2e-4 to 1e-3.
 - t1200g31 keeps a radiative layer 1.2% superadiabatic.
 
-**Toy tests** (`scripts/free_rcb/toy_detached.py`; figures `figures/toy_detached/toy_detached.png` and `toy_cloudy.png`):
+**Unconverged levels are "unknown", not "too deep"** (2026-12-24, 15:45). A trial that didn't converge used to end the bracket like an unstable one, so the RCB (or a window edge) could be placed against a level that had only failed. Now such a level is a provisional edge:
+- Before the RCB is placed against it, it is retried from the level next to it, then with half the step limit (`RETRY_LIMIT`), and then up to `UNKNOWN_SKIP` = 2 levels beyond it are tried. If one of them is good, the bracket reopens to the next deeper edge.
+- If the search still ends against an unconverged level and the answer isn't consistent in every layer, `solve_rce` returns `converged` False, with the pressure range in `rcb_unresolved` and in the note. The same holds for the window's edges and its one-layer seed.
+- Without failed solves, the search takes the same steps and gives bit-identical answers (78 toy setups, t1500g31f2, t1800g316f4). With failures injected into the toys, the old search returned an inconsistent answer without warning in 130 of 884 cases; the new one recovered the right answer in 863 and flagged the other 21.
+- Which runs of the limiter study and the 80-model sweep used which version: `logs/rcb_unknown/VERSIONS.md`.
+
+**Toy tests** (`scripts/free_rcb/toy_detached.py`, removed in commit `bfb5c6d2`; figures `figures/toy_detached/toy_detached.png` and `toy_cloudy.png`):
 - **Grey toy:** a grey-diffusion atmosphere with an opacity bump, and an exhaustive reference over every window position with the RCB within ±4 levels. Across 25 bump strengths and 17 bump depths (one zone, two zones, and the window disappearing), the new method matches the reference in **42 of 42** cases. The zone search matches 21.
 - **Cloudy toy:** the opacity is a deck just above where T crosses a condensation curve, so it moves with the profile. Across 48 cloud settings, the new method is consistent in **48 of 48**, from either a radiative-equilibrium or a cloud-free start. The zone search's results depend on its start (the table in §6).
 
@@ -407,7 +413,7 @@ Fig. 3 of the Diamondback paper shows P–T profiles at Teff = 900, 1300, 1800 a
 - `figures/cloudy/morley24_fig3.png`: against Diamondback.
 - `figures/cloudy/morley24_fig3_picaso.png`: against base PICASO `climate()`, cloudy models only.
 
-All 8 new-solver runs are consistent: radiative |r| ≤ 3e-9, and no convective layer with r > 0.
+All 8 new-solver runs are flux-balanced (radiative |r| ≤ 3e-9). In the saved paired reruns (`nlp_rcb_speed_irradiation.md` §3), 5 of the 8 are also free of convective layers with r > 0. The other three: t1300 fsed 8 (5 layers just below the RCB, r up to +0.088), t1300 fsed 4 (+0.009, 1 layer; also a radiative layer superadiabatic by 1.3e-3) and t900 fsed 4 (+0.008, 3 layers).
 
 | model | wall | zones (layers) |
 |---|---|---|
@@ -491,6 +497,6 @@ The t2000g316f4 "before" figure comes from an earlier run on older code, so its 
   - `--start cloudless` (the default) for our cloudless solution; `nc` and `f` for the Diamondback profiles.
 - `scripts/free_rcb/sweep_cloudy.py`: the (Teff, g) sweep's figures (§9).
 - `scripts/free_rcb/morley24_fig3.py`: Morley et al. (2024) Fig. 3 against the new solver; `--reference picaso` (default) or `diamondback` (§10).
-- `scripts/free_rcb/toy_detached.py`: the grey and cloud-following toys, their references and figures (§6, §7).
+- `scripts/free_rcb/toy_detached.py` (removed in commit `bfb5c6d2`): the grey and cloud-following toys, their references and figures (§6, §7).
 - `scripts/free_rcb/cloudy_diamondback.py` and `compare_picaso_cloudy.py`: model setup and comparisons.
 - `scripts/free_rcb/fast_virga.py`: a runtime patch that speeds up virga, applied without modifying the checkout.

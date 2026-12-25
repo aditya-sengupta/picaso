@@ -22,10 +22,10 @@ The plan was to replace both parts with one IPOPT solve: a continuous convective
 - "Maximize P_b subject to stability" then selects PICASO's RCB exactly in both models (27.402 bar at 1000 K, 0.10925 bar at 2000 K).
 - Solved in reduced space (a Newton solve for T at each P_b, then a 1-D search over P_b), it found the right RCB every time. Full-space IPOPT over (T, P_b) together found it from 3 of 6 starting points and reported local infeasibility from the other 3.
 
-**Conclusion 3: with chemistry and opacities included, the reduced-space solver matches PICASO's RCB in 2 of 3 single-zone models and is 9–13× faster than `climate()`** (§2b).
-- It uses an exact Jacobian that includes the chemistry/opacity T-dependence, validated against finite differences, and refreshes chemistry only when a heuristic says to.
+**Conclusion 3: with chemistry and opacities included, the reduced-space solver matches PICASO's RCB in 2 of 3 single-zone models and is much faster than `climate()`** (§2b). With compilation excluded on both sides it is 16–48× faster than PICASO's defaults, and 1–3.4× faster than PICASO with the exact Jacobian and fused flux kernel (`nlp_rcb_runtime.md`, "Full solves"). The 9–13× in the benchmark table below is from an earlier version and includes PICASO's compilation time.
+- It uses an exact Jacobian that includes the chemistry/opacity T-dependence, validated against finite differences, and recomputes chemistry and opacities at every T.
 - At 1500 K it puts the RCB one layer above PICASO's, which only holds within PICASO's 5e-3 tolerance.
-- It can't represent detached convective zones, so in the two cold models (400 K, 700 K) it gives a different and physically inconsistent structure.
+- With one RCB it can't represent detached convective zones, so in the two cold models (400 K, 700 K) it gives a different and physically inconsistent structure. `solve_rce(two_zones=True)` (`nlp_rcb_clouds.md` §7) can represent them, but hasn't been run on these two models.
 
 What does carry over (§4):
 - the flux residual;
@@ -79,7 +79,7 @@ This is the standard statement of RCE: in each layer, either the convective flux
   - Measured: once the penalty is strong enough to make the correct root locally optimal (λ ≥ 1e4), the −2 and −4 roots become locally optimal too (§3).
 
 **(b) The flux tolerance is larger than the margins that decide the RCB.**
-- PICASO's convergence criterion (|r| ≤ 5e-3 in radiative layers) turns into a band in the NLP, inside which every profile counts the same.
+- PICASO's flux criterion (|r| ≤ 5e-3 in radiative layers; `t_start` can also stop when the temperature step is below 0.5%, whatever the flux) turns into a band in the NLP, inside which every profile counts the same.
 - At 2000 K the shallow roots break the convective-flux condition by only 1.5e-3–5e-3, which is inside that band. Within the band, the optimizer can make any nearby RCB look feasible.
 - The band also leaves the optically thin upper layers undetermined. They drifted 18% hotter with continuous indicators, and into a 2,600–3,000 K inversion with 0/1 indicators.
 - An exact root (r = 0) fixes the drift, but then the RCB choice has nothing to trade against.
@@ -161,10 +161,10 @@ This is the standard statement of RCE: in each layer, either the convective flux
   - Bisect on m between the start and the bottom. With good level lo and bad level lo + 1: if lo + 1 is stable (so r < 0 below it), the answer is exactly ln P[lo + 1]; otherwise a radiative layer turns superadiabatic inside layer lo, and the answer is found by bisection in s inside it.
   - Steps along the path use the tangent predictor and Newton, halving the step if Newton fails (at most 3 halvings for a bracket trial).
   - Trial levels are solved only to |G| < 1e-4 (`WALK_TOL`). A level is re-solved to the final tolerance when the quantity deciding it is within 20 × `WALK_TOL` of zero. The returned point is always solved to the final tolerance, and its decision is re-checked there.
-  - Every iterate is clipped to [`Opagrid.tmin`, `T_MAX` = 5199.9 K], PICASO's upper limit.
+  - Every iterate is clipped to [`Opagrid.tmin`, `T_MAX` = 5199.9 K]. This limit is the new solver's own: PICASO here clips at 10,000 K (`tmax` in `justdoit.climate`).
 - `CoupledFluxResidual`: r(T) with chemistry and opacities recomputed at T itself (`add_pt`, `premix_atmosphere`, `calculate_atm`). Its `jacobian` defaults to the full Jacobian below.
 - `RCBPressureSystem.solve(..., broyden=True)`: the exact Jacobian is computed at the start of a solve, then corrected after every step by a Broyden rank-1 update. Whenever the line search fails with a Broyden-updated Jacobian, the exact one is recomputed and the step retried; the solve gives up only when the line search fails with an exact Jacobian.
-- `solve_rce(bundle, opacityclass, T0, rcb_level0, adiabat)`: puts it together; one call returns the converged T(P) and RCB. Chemistry and opacities are recomputed at every T (`CoupledFluxResidual`), with the full Jacobian and Broyden updates. Its only options are `G_tol`, `newton_max_iter` and `verbose`. It runs single-threaded, so independent solves can run in parallel, one per core (`scripts/free_rcb/parallel_solves.py`; the `nblocks` thread option was removed); the search constants (`WALK_TOL`, `S_TOL`, `MARGIN_FACTOR`, `MAX_DLNT`, the halving limits) are module constants.
+- `solve_rce(bundle, opacityclass, T0, rcb_level0, adiabat)`: puts it together; one call returns the converged T(P) and RCB. Chemistry and opacities are recomputed at every T (`CoupledFluxResidual`), with the full Jacobian and Broyden updates. Its options are `G_tol`, `newton_max_iter`, `verbose`, and, since the cloudy work, `clouds` and `two_zones`. It runs single-threaded, so independent solves can run in parallel, one per core (`scripts/free_rcb/parallel_solves.py`; the `nblocks` thread option was removed); the search constants (`WALK_TOL`, `S_TOL`, `MARGIN_FACTOR`, `MAX_DLNT`, the halving limits) are module constants.
 
 **Exact Jacobian with the chemistry/opacity T-dependence** (`picaso/flux_jacobian.py`)
 - `_jac_full_one_wavelength` / `thermal_flux_jacobian_full` differentiate `get_thermal_1d` in forward mode with respect to every level temperature. That covers the Planck source and, through d(dtau, w0, cosb)/dT for each layer and each of its two levels, the optical properties.
@@ -240,7 +240,7 @@ This is the standard statement of RCE: in each layer, either the convective flux
 **Temperature cap and cold starts** (`scripts/free_rcb/check_cold_start.py`)
 - Isothermal starts T0 = 0.5, 1, 1.5 × Teff with the old deep start (RCB guess at level 89), no cap: 7 of 15 converged, every one to the stored-guess answer (to 4e-6). All failures were the first Newton solve at level 89.
 - The reason: with the RCB at level 89 the whole atmosphere above must carry the flux radiatively. That root exists but is very hot. Solved without a cap from the stored guess, it reaches 9880 K (700 K model), 11,008 K (1000 K), 9174 K (1500 K) and 6591 K (2000 K); only the 400 K model stays below 5199.9 K (2075 K).
-- With PICASO's 5199.9 K cap on every iterate, those roots are out of reach: the level-89 start then fails in 4 of 5 models even from PICASO's own stored guess.
+- With the new solver's 5199.9 K cap on every iterate, those roots are out of reach: the level-89 start then fails in 4 of 5 models even from PICASO's own stored guess.
 
 **Shallow start and bracketing** (`scripts/free_rcb/check_shallow_start.py`)
 - So start shallow instead. With the RCB high, the radiative zone is small and the convective zone follows the adiabat, so the starting solve is feasible and cool; the search then only deepens.
@@ -327,7 +327,7 @@ This is the standard statement of RCE: in each layer, either the convective flux
 | chemistry + opacities | 94 calls, 1.6 s (0.8%) | 210 rebuilds, **11.9 s (34%)**; 5.7 s of it is `get_continuum` |
 
 - **Saved:** almost all of it is the Jacobian, 184.5 s → 13.4 s.
-  - PICASO builds it from 91 flux calls per Newton iteration, 46 `t_start` calls × several iterations.
+  - PICASO builds it from one flux call per radiative level per Newton iteration (`t_start` loops over `n_top..n_strt` only, so at most 90 and fewer as the RCB rises), over 46 `t_start` calls.
   - The new solver uses the exact kernel, about 2.3 flux-call equivalents, and Broyden updates.
   - The compiled Newton bookkeeping in `t_start` (15.7 s) also disappears.
 - **Spent more:** flux evaluations (327 vs 119) and chemistry/opacity rebuilds (210 vs 94). Every path step, bisection and Newton iterate needs a residual, and chemistry follows T.
@@ -341,7 +341,7 @@ This is the standard statement of RCE: in each layer, either the convective flux
   3. **Frozen-opacity Jacobians, 8.2 s (23%).** Most come from the start of each Newton solve and from path tangents. They could be Broyden-updated across neighbouring solves on the path, not only within one.
   4. **Chemistry/opacity rebuilds:** fewer through a looser walk tolerance, or by reusing the linearized model across path steps.
 
-- **1000 K and 2000 K:** same RCB. The new solver's T is within 2.4e-4 and 9e-3 of PICASO's, and its radiative layers balance flux to ~1e-8, against PICASO's ~3e-3 (its tolerance is 5e-3).
+- **1000 K and 2000 K:** same RCB. The new solver's T is within 2.4e-4 and 9e-3 of PICASO's, and its radiative layers balance flux to ~1e-8, against PICASO's ~3e-3 (its flux tolerance is 5e-3).
 - **1500 K:** RCB at 62 instead of 63, with T within 2.5e-3.
   - PICASO's radiative layers are only balanced to 4.6e-3, close to its tolerance. The new solver's answer passes every check: radiative layers stable with a margin of 0.04, and r < 0 in the first convective layer.
   - This is probably PICASO stopping at its tolerance, but it hasn't been checked layer by layer.
@@ -404,7 +404,7 @@ All runs use preweighted `sonora_2121grid_feh0.0_co0.46` opacities, chemical equ
   - Both give the same convective zones and the same T(P) to 1e-5.
   - The rest of `t_start` (line search, rebuilding the convective layers) now dominates the run time.
 
-**Scripts** (`scripts/free_rcb/`)
+**Scripts** (`scripts/free_rcb/`). Commit `bfb5c6d2` removed `benchmark_rce.py`, `plot_rce_comparison.py`, `animate_rce.py`, `profile_solvers.py`, `profile_get_fluxes.py`, `parallel_solves.py`, `check_cold_start.py`, `check_shallow_start.py`, `diagnose_isothermal_stall.py` and `toy_detached.py`; they are in its parent commit.
 - Shared setup: `reference_models.py` (load a reference model and its stored initial guess, build a bundle or a `FluxResidual`, the exact adiabat).
 - Checks: `check_flux_residual_diamondback.py`, `check_full_jacobian.py`, `diagnose_isothermal_stall.py`. (`check_adiabat_spline.py` was removed with `AdiabatSpline`.)
 - The indicator-formulation scripts (`nlp_fixed_point.py`, `nlp_rcb_recovery.py`, `kkt_check.py`, `kkt_check_penalty.py`, `check_rcnlp_derivatives.py`) have been removed. The commits up to `ea4154c` still have them.
@@ -416,9 +416,8 @@ All runs use preweighted `sonora_2121grid_feh0.0_co0.46` opacities, chemical equ
 0. **Continuous RCB pressure (§2a), solved in reduced space.**
    - Next:
      - check the 1500 K RCB layer by layer;
-     - try the refresh heuristic with expensive chemistry (disequilibrium, clouds), where it should matter most;
-     - rerun the PICASO benchmark with the bracketing search and the temperature cap;
-   - **Detached convective zones are the main gap** (700 K, 400 K). They need more boundary pressures: the top and bottom of each detached zone, blended the same way. The search would also need to check r ≤ 0 in every convective layer, not just the first.
+     - (done) the PICASO benchmark with the bracketing search and the temperature cap: `nlp_rcb_runtime.md`, "Full solves";
+   - **Detached convective zones are the main gap** (700 K, 400 K). They need more boundary pressures: the top and bottom of each detached zone, blended the same way. The search would also need to check r ≤ 0 in every convective layer, not just the first. `solve_rcb_two_zones` now does this for one radiative window; these two models still have to be rerun with it.
 
 The two options below were proposed before §2a and are now fallbacks:
 
@@ -433,11 +432,11 @@ The two options below were proposed before §2a and are now fallbacks:
    - At about 7 fixed-RCB roots per opacity update, this is a few seconds per update, and it doesn't depend on the initial guess.
    - It can't find detached zones, but it is a good starting point for option 1.
    - The reduced-space version of option 0 is the continuous form of this option, and it gives the same answer.
-3. **Also not started:** updating chemistry and opacities between solves, irradiated planets, and clouds.
+3. **Since done:** chemistry and opacities at every T (§2b), clouds (`nlp_rcb_clouds.md`) and irradiated planets (`nlp_rcb_speed_irradiation.md`).
 
 ## Loose ends
 
 - `nlp_rcb_formulation.md` now describes the continuous RCB pressure formulation; the indicator formulation is summarized only in this file (§2, §3).
 - The full `rcb_pressure.py` output is in a temporary scratch folder (`/private/tmp/claude-501/s/923348091453/scratchpad/rcb_pressure.log`). That run predates moving the roots into `RCBPressureSystem`; the rerun of the reduced-space checks matches it.
 - `scripts/load_diamondback.py::find_rcb_diamondback` can't read cloudless (`nc`) files.
-- `climate.py:2607` sets `OpacityNoEd_clear=holes[0]` where it should be `holes[1]`. This is an existing bug that only affects patchy clouds.
+- `climate.py:2675` and `climate.py:2808` set `OpacityNoEd_clear` from `holes[0]` where it should be `holes[1]` (line 2718 has it right). This is an existing bug that only affects patchy clouds.
