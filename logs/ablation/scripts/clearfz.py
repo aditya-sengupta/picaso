@@ -1,0 +1,18 @@
+import sys,os,itertools
+sys.path.insert(0,'/Users/adityasengupta/picaso/scripts/free_rcb')
+part,start,tag=int(sys.argv[1]),sys.argv[2],sys.argv[3];opts=dict(a.split('=') for a in sys.argv[4:]);sys.argv=sys.argv[:1]
+import numpy as np, sweep_diamondback as sd, picaso.rcb_nlp as rn, picaso.rce_free_zones as fz
+for k,v in opts.items(): setattr(fz,k,type(getattr(fz,k))(float(v)))
+rn.RCBPressureSystem.on_iterate=None
+grid=[(t,g) for t in range(900,2401,100) for g in (31,100,316,1000,3160)]
+if start=='iso3': grid=grid[::3]
+for t,g in grid[part::4]:
+    z=np.load(f'figures/cloudy/benchmark/t{t}g{g}_cloudless.npz');P=z['P'];N=len(P)
+    if start.startswith('iso'): T0,rcb=np.full(N,float(t)),80
+    else:
+        T0=sd.cd.load_pt(f't{t}g{g}nc_m0.0_co1.0')[1];rcb=sd.egp_rcb(f't{t}g{g}nc',P)
+    b=sd.make_bundle(t,g,P,T0,rcb)
+    try: o=fz.solve(b,sd.opacity_ck,T0,rcb,sd.cd.adiabat,None,verbose='v' in tag)
+    except Exception as e: print('CLR',tag,start,t,g,'ERR',type(e).__name__,e,flush=True);continue
+    n=tuple(o['nstr'][1:5]);ref=tuple(int(k) for k in z['nstr'][1:5])
+    print(f"CLR {tag} {start} t{t}g{g} {'CONV' if o['converged'] else 'no'} m {o['max_abs_G']:.0e} off {max(o['max_dnabla_rad'],o['max_r_conv'],0):.1e} its {o['newton_its']} jac {o['jacobians']} zones {n} stored {ref} {'same' if n==ref else 'DIFF'} dT {np.abs(o['temperature']/z['T']-1).max():.1e} {o['wall']:.1f}s",flush=True)

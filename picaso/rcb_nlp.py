@@ -1657,27 +1657,26 @@ class CoupledFluxResidual:
 
 
 def solve_rce(bundle, opacityclass, T0, rcb_level0, adiabat, G_tol=1e-7, newton_max_iter=80, verbose=True,
-              clouds=None, two_zones=False):
+              clouds=None, two_zones=False, method='free'):
     """
-    Radiative-convective equilibrium with a continuous RCB pressure and chemistry/opacities
-    consistent with T, in one reduced-space solve: chemistry and opacities are recomputed at every
+    Radiative-convective equilibrium with chemistry/opacities consistent with T. method='free' (default): rce_free_zones.solve,
+    which finds the zones with T, for every atmosphere (cloudless or cloudy, with or without a star); it starts convective below
+    rcb_level0, and G_tol, newton_max_iter and two_zones do not apply. method='search', kept for comparison: a continuous RCB
+    pressure in one reduced-space solve, where clouds get their Kzz from the clear-sky fluxes, unlike PICASO's. There, chemistry and opacities are recomputed at every
     T (CoupledFluxResidual), with the exact Jacobian (including d(opacity)/dT) and Broyden updates.
 
     `bundle` must have gravity, effective_temp, inputs_climate and atmosphere (chemistry) set.
     rcb_level0 is the shallow level the bracketing search starts from (SHALLOW_START); it should
     lie above the expected RCB, where the starting solve is feasible.
-    clouds: optional VirgaClouds, recomputed with the chemistry at every T. Without a star this is then rce_free_zones.solve
-    (zones found with T; Kzz from the cloudy fluxes, as PICASO's), started convective below rcb_level0; G_tol, newton_max_iter
-    and two_zones do not apply. With a star, the search below is still used, with Kzz from the clear-sky fluxes (a printed warning says so).
+    clouds: optional VirgaClouds, recomputed with the chemistry at every T.
     two_zones: after the RCB, look for one radiative window inside the convective zone
     (solve_rcb_two_zones); the result then has 'nstr' (PICASO's layout) and 'bounds' (s1, s2, s3).
     """
-    if clouds is not None:
-        if FluxResidual.from_bundle(bundle, opacityclass, temperature=T0).compute_reflected:
-            print("solve_rce: WARNING: cloudy atmosphere with a star: the clouds' Kzz uses the clear-sky fluxes, unlike PICASO's", flush=True)
-        else:
-            from . import rce_free_zones
-            return rce_free_zones.solve(bundle, opacityclass, T0, rcb_level0, adiabat, clouds, verbose=verbose)
+    if method == 'free':
+        from . import rce_free_zones
+        return rce_free_zones.solve(bundle, opacityclass, T0, rcb_level0, adiabat, clouds, verbose=verbose)
+    if method != 'search':
+        raise ValueError(f"solve_rce: method must be 'free' or 'search', not {method!r}")
     t0 = time.perf_counter()
     if verbose:
         print(f'solve_rce: Teff {bundle.inputs["planet"]["T_eff"]} K, '

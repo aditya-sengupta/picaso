@@ -1,9 +1,10 @@
 """
-Radiative-convective equilibrium with virga clouds, the convective zones free, and PICASO's Kzz.
+Radiative-convective equilibrium with the convective zones free: cloudless or with virga clouds (PICASO's Kzz), with or without a star.
 
 Every layer is either radiative (flux balance r = 0, and nabla <= nabla_ad) or convective (nabla = nabla_ad, and r <= 0:
 convection carries flux upward). Each Newton iteration linearizes r and nabla - nabla_ad once and solves the linearized problem
 together with those conditions (lcp), so the temperatures and the zones converge together; there is no search over zones.
+Boundaries lie on grid levels. Without clouds r depends on T only, and everything below about Kzz and w drops out.
 
 The clouds' Kzz comes from PICASO's get_kzz with the net flux of the *cloudy* atmosphere, as in climate.profile. (rcb_nlp.VirgaClouds
 uses the clear-sky flux, which is a different problem: 6% in T for t900g316f4.) The cloud then depends on the fluxes and the
@@ -11,8 +12,9 @@ fluxes on the cloud, a loop that repeated substitution does not converge, so it 
 - unknowns: x = ln T at the levels, and w = (-r)^(1/3) in the convective layers. Kzz goes as the cube root of the convective flux,
   -r, so r is close to linear in w; the remaining w^3 = -r is solved exactly in the linear model (flux_loop).
 - in radiative layers the flux given to get_kzz is the balanced one, which is exact at the solution.
+- with a star, get_kzz gets the thermal flux only, as in PICASO: the total less the starlight's, taken from the previous evaluation.
 
-At most two convective zones, the lower one reaching the bottom, as in PICASO. No starlight and no patchy clouds.
+At most two convective zones, the lower one reaching the bottom, as in PICASO. No patchy clouds.
 """
 import time
 
@@ -24,7 +26,7 @@ from .flux_jacobian import thermal_flux_jacobian_cloud
 
 R_MAX = -1e-5             # convective layers' flux for Kzz is kept at or below this (units of sigma Teff^4)
 W_MIN = (-R_MAX) ** (1 / 3)
-FLOOR = 35                # no convective layers above this level
+FLOOR = 20                # no convective layers above this level
 SETTLE = 1e-2             # once zones repeat, they change only from states with max|G| below this
 REPEATS = 2               # times a layout may come back before that
 CONSISTENT = 5e-3         # zones accepted when max(r in convective layers, nabla - nabla_ad in radiative ones) is below this
@@ -127,34 +129,52 @@ def _w(r):
     return np.maximum(-r, -R_MAX) ** (1 / 3)
 
 
-class CloudyModel:
+def _layers(vis):
+    """(levels, midpoints) fluxes in r's layout: the top level, then the layer midpoints."""
+    return np.concatenate([np.asarray(vis[0])[:1], np.asarray(vis[1])[:-1]])
+
+
+class Model:
     """r (levels: top, then layer midpoints; units of sigma Teff^4) and its Jacobian at (T, w, zones)."""
 
     def __init__(self, bundle, opacityclass, T0, clouds, adiabat):
         self.fr = rn.CoupledFluxResidual(bundle, opacityclass, T0, clouds=clouds)
-        self.cl, self.adiabat = clouds, adiabat
+        self.cl, self.adiabat, self.cloudy = clouds, adiabat, clouds is not None
         self.P = np.asarray(self.fr.pressure, dtype=float)
         self.N = len(self.P)
         self.dlnP = np.diff(np.log(self.P))
         self.Ftop = None
         self.n_flux = self.n_jac = 0
-        clear = self.fr._clear_at(np.asarray(T0, dtype=float))
-        if clear.compute_reflected or clear.do_holes:
-            raise NotImplementedError('free zones: no starlight, no patchy clouds')
+        clear = self._clear(np.asarray(T0, dtype=float))
+        if clear.do_holes:
+            raise NotImplementedError('free zones: no patchy clouds')
+        self.star, self.vis = bool(clear.compute_reflected), np.zeros(self.N)
         self.lnT_bounds = np.log(max(float(clear.Opagrid.tmin), 1e-300)), np.log(rn.T_MAX)
 
+    def _clear(self, T):
+        return self.fr._clear_at(T) if self.cloudy else self.fr._at(T)
+
     def clear_r(self, T):
-        return np.asarray(self.fr._clear_at(T)(T))
+        return np.asarray(self._clear(T)(T))
 
     def __call__(self, T, w, conv):
         cl, N = self.cl, self.N
         T = np.array(T, dtype=float)
+        if not self.cloudy:                               # r depends on T only
+            self.at = dict(T=T, w=np.array(w), conv=conv)
+            self.n_flux += 1
+            return self.clear_r(T)
         clear = self.fr._clear_at(T)
         A, tidal = clear.Atmosphere, np.asarray(clear.tidal, dtype=float)
         norm = np.broadcast_to(np.asarray(clear.norm, dtype=float), (N,))
         nstr, mmw = np.array(nstr_of(conv)), float(np.mean(A.mmw_layer))
         F = np.zeros(N)
         F[:-1] = (np.where(conv, -np.asarray(w) ** 3, 0.0) * norm[1:] - tidal[1:]) / clear.rfaci
+        if self.star:
+            if not self.n_flux:
+                clear(T)                                  # computes the clear-sky starlight
+                self.vis = _layers(clear._vis)
+            F[:-1] -= clear.rfacv * self.vis[1:] / clear.rfaci
         F[-1] = F[-2]                                     # unused
         if self.Ftop is None:
             Fl, _, up = clear._thermal_fluxes(T, with_top=True)
@@ -165,6 +185,11 @@ class CloudyModel:
         f = cl.attach(clear, cld)
         Fl, Fm, up = f._thermal_fluxes(T, with_top=True)
         r = (clear.rfaci * rn._assemble(Fl, Fm) + tidal) / norm
+        if self.star:
+            cl.anchor = dict(T=T, cld=cld)                # visible() takes the cloud's grid from it
+            f._vis = cl.visible(self.fr.bundle, self.fr.opacityclass, T, cld)
+            self.vis = _layers(f._vis)
+            r = r + clear.rfacv * self.vis / norm
         self.at = dict(T=T, w=np.array(w), conv=conv, clear=clear, f=f, cld=cld, kz=kz, F=F, Ftop=self.Ftop, nstr=nstr, mmw=mmw, norm=norm)
         self.Ftop = up * (1 - r[0] * norm[0] / np.sum(up))     # with the net flux at the top balanced
         self.n_flux += 1
@@ -173,9 +198,13 @@ class CloudyModel:
     def jacobian(self):
         """dr/dlnT at fixed w, and dr/dw, at the latest call's point."""
         a, cl, N = self.at, self.cl, self.N
+        if not self.cloudy:
+            self.n_jac += 1
+            return np.asarray(self.fr.jacobian(a['T'])) * a['T'][None, :], np.zeros((N, N - 1))
         T, clear, f = a['T'], a['clear'], a['f']
         A, I, Z = clear.Atmosphere, np.eye(N), np.zeros((N, N))
-        dprops = self.fr._mix_cloud(self.fr.optical_derivatives(T), f, clear)
+        dclear = self.fr.optical_derivatives(T)
+        dprops = self.fr._mix_cloud(dclear, f, clear)
         dF, k = np.zeros((N, N)), np.flatnonzero(a['conv'])
         dF[k, k] = -3 * a['w'][k] ** 2 * a['norm'][k + 1]
         dT = np.hstack([I, Z])
@@ -199,12 +228,17 @@ class CloudyModel:
         if big > 0:
             s = np.abs(cT).max() / big
             Jw = (J(cT + s * cw) - JT) / s
+        if self.star:                                     # the starlight's response to w is left out
+            cloud = [rg(a['cld'][k]) for k in ('opd_per_layer', 'single_scattering', 'asymmetry')]
+            JT = JT + self.fr._visible_jacobian(T, f, clear, dclear, cloud, np.einsum('jmqw,jmk->qjwk', basis, cT))
         self.n_jac += 1
         return JT * T[None, :], Jw[:, :N - 1]
 
     def consistent(self, T, conv, tol=1e-9, max_iter=25):
         """r at T and the given zones with Kzz's flux loop converged (clouds recomputed, no averaging), and the loop's error."""
         w, best = _w(self.clear_r(T)[1:]), None
+        if not self.cloudy:
+            return self(T, w, conv), 0.0
         for _ in range(max_iter):
             r = self(T, w, conv)
             e = float(np.abs(np.where(conv, np.minimum(r[1:], R_MAX) + w ** 3, 0)).max())
@@ -232,17 +266,25 @@ def limit_lnT(x, v, delta):
     return np.where(a > delta, v + np.sign(x - v) * delta * (1 + np.tanh(np.maximum(a / delta, 1) - 1)), x)
 
 
+def damp_heating(step):
+    """
+    Newton steps in ln T, with the upward ones taken in T^4: ln(1 + 4 step) / 4. Emission goes as T^4 or steeper, so a level that is
+    too cold gets a step in ln T that is far too large, while one that is too hot does not.
+    """
+    return np.where(step > 0, np.log1p(4 * np.maximum(step, 0)) / 4, step)
+
+
 def solve(bundle, opacityclass, T0, rcb_layer0, adiabat, clouds, tol=1e-8, max_iter=40, t_limit=0.1, verbose=True):
     """
     From the profile T0, convective below layer rcb_layer0 (e.g. the cloudless solution). T moves by about t_limit in ln T
-    per iteration at most, less where a level reverses direction. The Jacobian is reused (Broyden) while the zones hold and
+    per iteration at most (damp_heating, then limit_lnT), less where a level reverses direction. clouds: VirgaClouds, or None. The Jacobian is reused (Broyden) while the zones hold and
     max|G| falls fourfold. When a layout comes back, the solve returns to its best state and moves boundaries one layer at a
     time, each from a nearly converged state; if no layout is consistent, it ends on the least inconsistent one.
     Converged: max|G| < tol and zones consistent to CONSISTENT. Returns solve_rce's fields.
     """
     say = (lambda s: print(s, flush=True)) if verbose else (lambda s: None)
     t0 = time.perf_counter()
-    M = CloudyModel(bundle, opacityclass, T0, clouds, adiabat)
+    M = Model(bundle, opacityclass, T0, clouds, adiabat)
     hook = rn.RCBPressureSystem(M.fr, adiabat)            # only carries the state to RCBPressureSystem.on_iterate
     N, i, lnP = M.N, np.arange(M.N - 1), np.log(M.P)
     clip = lambda x: np.clip(x, *M.lnT_bounds)
@@ -262,13 +304,13 @@ def solve(bundle, opacityclass, T0, rcb_layer0, adiabat, clouds, tol=1e-8, max_i
         delta[:] = t_limit
         dx_prev[:] = 0
 
-    say(f'free zones: from layer {rcb_layer0}, Kzz from the cloudy fluxes')
+    say(f'free zones: from layer {rcb_layer0}' + (', Kzz from the cloudy fluxes' if M.cloudy else ', no clouds'))
     for it in range(max_iter + 1):
         T, nstr = np.exp(x), nstr_of(conv)
         r = M(T, w, conv)
         g, g_lo, g_hi = adiabat.layer(T, M.P)
         d = np.diff(x) / M.dlnP - g
-        loop = np.where(conv, np.minimum(r[1:], R_MAX) + w ** 3, 0.0)
+        loop = np.where(conv & M.cloudy, np.minimum(r[1:], R_MAX) + w ** 3, 0.0)
         m = float(max(np.abs(np.r_[r[:1], np.where(conv, d, r[1:])]).max(), np.abs(loop).max()))
         off = float(max(d[~conv].max(), r[1:][conv].max(), 0.0))
         same = prev == nstr
@@ -278,8 +320,6 @@ def solve(bundle, opacityclass, T0, rcb_layer0, adiabat, clouds, tol=1e-8, max_i
         if hook.on_iterate is not None:
             hook.on_iterate(hook, x, b[0], m)
         line = f'  it {it:2d} {time.perf_counter() - t0:5.1f} s: zones {nstr[1:5]}, max|G| {m:.1e}, zones off by {off:.1e}'
-        if m < SETTLE and off < CONSISTENT:
-            final = True
         if (m < tol and same and final) or it == max_iter:
             say(line)
             break
@@ -306,9 +346,9 @@ def solve(bundle, opacityclass, T0, rcb_layer0, adiabat, clouds, tol=1e-8, max_i
         bd = d - Ad @ x
         free = not final and (not settled or m < SETTLE)
         c, y, wm = conv, x.copy(), w.copy()
-        for _ in range(PASSES):                           # Kzz's flux loop, linearized at the linear model's own solution
-            wm = flux_loop(r, JT, Jw, w, y - x, conv, wm)
-            k, dwdx = np.flatnonzero(conv & (wm > W_MIN)), np.zeros((N - 1, N))
+        for _ in range(PASSES if M.cloudy else 1):        # Kzz's flux loop, linearized at the linear model's own solution
+            wm = flux_loop(r, JT, Jw, w, y - x, conv, wm) if M.cloudy else w
+            k, dwdx = np.flatnonzero(conv & M.cloudy & (wm > W_MIN)), np.zeros((N - 1, N))
             if len(k):
                 dwdx[k] = -np.linalg.solve(Jw[1:][np.ix_(k, k)] + np.diag(3 * wm[k] ** 2), JT[1:][k])
             Ar = JT + Jw @ dwdx
@@ -319,7 +359,8 @@ def solve(bundle, opacityclass, T0, rcb_layer0, adiabat, clouds, tol=1e-8, max_i
             if np.abs(y - y_old).max() < 1e-10:
                 break
         if free and m < tol and same and (c == conv).all():
-            final = True                                  # a fixed point: no other layout is preferred
+            say(line)
+            break                                         # a fixed point: no other layout is preferred
         if free and settled and (c != conv).any():
             tried[nstr] = (off, x, w, conv)
             c, order = _shift(conv, c), list(tried.values())
@@ -332,14 +373,15 @@ def solve(bundle, opacityclass, T0, rcb_layer0, adiabat, clouds, tol=1e-8, max_i
                     continue
                 c = conv
             y = clip(_newton(Ar, br, Ad, bd, c))
-        step = y - x
+        step = damp_heating(y - x)
+        y = x + step
         delta = np.where((step * dx_prev < 0) & (np.abs(step) > 1e-12), 0.5 * delta, np.minimum(1.5 * delta, t_limit))
         x_new = clip(limit_lnT(y, x, delta))
         limited = int(np.sum(x_new != y))
         say(line + f' -> {nstr_of(c)[1:5]}, step {np.abs(step).max():.2f}, {limited} levels limited')
         dx_prev = x_new - x
-        w_new = flux_loop(r, JT, Jw, w, dx_prev, conv, wm)
-        w_new = np.where(conv, w_new, _w((r + JT @ dx_prev + Jw @ (w_new - w))[1:]))      # new convective layers: their predicted flux
+        w_new = flux_loop(r, JT, Jw, w, dx_prev, conv, wm) if M.cloudy else w
+        w_new = w if not M.cloudy else np.where(conv, w_new, _w((r + JT @ dx_prev + Jw @ (w_new - w))[1:]))      # new convective layers: their predicted flux
         z_prev, r_prev, m_prev, prev = z, r, m, nstr
         x, w, conv = x_new, w_new, c
     ok = m < tol and off < CONSISTENT
@@ -350,3 +392,6 @@ def solve(bundle, opacityclass, T0, rcb_layer0, adiabat, clouds, tol=1e-8, max_i
                 rcb_layer=int(nstr[4] or nstr[1]), converged=bool(ok), rcb_unresolved=bool(m < tol and not ok), max_abs_G=m,
                 max_r_conv=float(r[1:][conv].max()), max_dnabla_rad=float(d[~conv].max()), newton_its=it, jacobians=M.n_jac,
                 flux_calls=M.n_flux, cloud_updates=M.n_flux, discontinuities=[], wall=wall, model=M)
+
+
+CloudyModel = Model        # name used by the analysis scripts

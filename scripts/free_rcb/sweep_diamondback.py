@@ -26,6 +26,7 @@ ap.add_argument('--part', default='0/1')
 ap.add_argument('--feh', type=float, default=0.0)
 ap.add_argument('--out', default='sweep_diamondback')
 ap.add_argument('--models', nargs='*')
+ap.add_argument('--reuse', help='run only the new solver, and take PICASO\'s runs from this earlier --out')
 a = ap.parse_args()
 os.environ['RCB_FEH'] = str(a.feh)
 
@@ -121,6 +122,12 @@ def run(model, record=True):
     jobs = [('new', T0, rcb), ('picaso', T0, rcb), ('picaso_db', T_db, rcb_db)]
     np.random.default_rng(sum(map(ord, model))).shuffle(jobs)
     save = dict(model=model, feh=a.feh, P=P, T_db=T_db, rcb_db=rcb_db, egp=cd.egp_zones(f'{model}_m0.0_co1.0'), T0=T0, rcb0=rcb)
+    if a.reuse:
+        z = np.load(os.path.join(OUT, '..', a.reuse, f'{model}_{M_TAG}.npz'))
+        if np.abs(z['T0'] / T0 - 1).max() > 1e-12 or int(z['rcb0']) != rcb:
+            raise RuntimeError(f'{a.reuse} started from another profile')
+        save |= {x: z[x] for x in z.files if x.startswith('picaso')}
+        jobs = [q for q in jobs if q[0] == 'new']
     for name, T, k in jobs:
         try:
             b = setup(model, T, k)
