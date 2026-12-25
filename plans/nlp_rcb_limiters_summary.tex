@@ -1,0 +1,141 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs,array}
+\usepackage{graphicx}
+\usepackage[round,sort&compress]{natbib}
+\usepackage[hidelinks]{hyperref}
+\graphicspath{{../figures/}}
+\newcolumntype{C}[1]{>{\centering\arraybackslash}p{#1}}
+\newcommand{\Teff}{T_{\rm eff}}
+\newcommand{\fsed}{f_{\rm sed}}
+\newcommand{\nad}{\nabla_{\rm ad}}
+
+\title{Limiting functions for cloudy radiative-convective equilibrium,\\
+and what reduces the run time}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+\vspace{-3.5em}
+
+Solving for a brown dwarf's temperature profile together with its clouds removes the inconsistency left when a cloud is held fixed during each solve \citep{mukherjee2023}, but it makes the flux residual change abruptly wherever the profile approaches a condensation curve. Plain Newton iteration then diverges. Our solver avoids this divergence by borrowing a limiter from circuit simulation \citep{nagel1975}, which restricts how far the temperature used for the opacities and cloud can move at each iteration. That limiter's form comes from the physics of a diode. It was not known whether a different function, or one derived from condensation, would work better, or whether the limiter controls the run time at all.
+
+We derived a limiter whose scale is set by the vapor pressure curves, and compared it with seven other functional forms. It converged on slightly more of the hardest solves, but over a grid of cloudy models it was no more reliable than the logarithmic limiter. In the 27 models where both used the same search for the radiative-convective boundary (RCB), all with $g\le100$~m\,s$^{-2}$, it needed a median of 33\% more Jacobians. A better search gave a clearer gain. Placing the boundaries by interpolation and abandoning failing solves sooner cut the total number of Jacobians by 29\% in 32 models.
+
+Solving for the convective zones and temperatures together removes the search altogether. This solver was faster than PICASO in two of three models compared and closer to equilibrium in all three. PICASO reported convergence for each of them, but its final profiles would require convection to carry 2--14\% of the total flux downward, against at most 0.4\% for the new solver. The new solver is not yet robust, since it converged for only four of the eleven models with saved results. The limiter and search comparisons compute the vertical mixing from clear-sky fluxes. The limiters have not been compared systematically with PICASO's mixing, which uses the cloudy atmosphere's fluxes, but the new solver does use it and failed when the condensation term was added to its limiter.
+
+\section{A limiter based on condensation}
+
+Let $x=\ln T$ be the Newton unknown at a level and $v$ the temperature at which chemistry, opacities and cloud are evaluated. Limiting restricts the move from the previous $\ln v$ toward $x$, and the residual is then corrected to first order from $v$ back to $e^x$. All the functions tested leave small moves alone, usually those below $\delta=0.1$, and compress or cap larger ones (Fig.~\ref{fig:range}a, Table~\ref{tab:limiters}). The logarithmic form is only the compressing branch of the circuit limiter, so unlike the original it is continuous.
+
+The diode limiter works because it uses a physical scale. A diode's current varies as $\exp(V/V_t)$, so $V_t$ sets how far the voltage can move before a linear model fails. Condensation has the same structure: the saturation vapor pressure varies as $\exp(-L/RT)$, so near a condensation curve the corresponding scale in $\ln T$ is $RT/L$. This scale is 0.017--0.041 for the silicate, iron and corundum clouds considered here, several times smaller than $\delta$. The condensation limiter therefore measures moves in a stretched coordinate $y$,
+\begin{equation}
+  \frac{{\rm d}y}{{\rm d}\ln T}=\frac{1}{\delta}+\sum_s\frac{e^{-|z_s|}}{(RT/L)_s},\qquad z_s=\frac{\ln T-\ln T_{c,s}}{(RT/L)_s},
+\end{equation}
+where $T_{c,s}$ is the condensation temperature of species $s$, and applies the tanh function to moves in $y$. Steps become short near a curve, and far from all curves the limiter reduces to the tanh form. The weight of the condensation term was not tuned.
+
+\begin{figure}[htb]
+\centering
+\includegraphics[width=\textwidth]{nlp_rcb_limiters_linear_range.pdf}
+\caption{(a) Limiting functions with $\delta=0.1$. The condensation limiter is drawn for a level that starts on a single condensation curve with $RT/L=0.03$. (b) Largest error in the linear prediction of the flux residual, relative to the largest predicted change, when one level's temperature is moved from the solution for $\Teff=2400$~K, $g=316$~m\,s$^{-2}$, $\fsed=4$. The larger of the errors for warming and cooling is shown. The band marks the range of $RT/L$ and the dashed line marks $\delta$.}
+\label{fig:range}
+\end{figure}
+
+\section{How the limiting functions compare}
+
+\begin{table}[htb]
+\setlength{\belowcaptionskip}{6pt}
+\centering
+\caption{Limiting functions with the limiter held fixed in the Jacobian. $d$ is the requested move and $u=|d|/\delta$. The middle columns give outcomes of five difficult solves at fixed RCB for $\Teff=2400$~K; ``on a jump'' means that the iteration settled on a discontinuity of the residual. The last columns give total Newton iterations for complete solutions at $g=316$~m\,s$^{-2}$ and $\fsed=4$. A dash means not run.}
+\label{tab:limiters}
+\small
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{lcccccccc}
+\toprule
+ & & & \multicolumn{3}{c}{Five difficult solves} & \multicolumn{3}{c}{Iterations at $\Teff$ (K)} \\
+\cmidrule(lr){4-6}\cmidrule(lr){7-9}
+Function & Limited move & $\delta$ & converged & on a jump & failed & 900 & 1800 & 2400 \\
+\midrule
+Condensation & tanh in $y$ & 0.1 & 3 & 0 & 2 & 136 & 30 & 84 \\
+Logarithmic & $\delta(1+\ln u)$ & 0.05 & 2 & 1 & 2 & -- & -- & 75 \\
+ & & 0.1 & 2 & 0 & 3 & 84 & 28 & 202 \\
+ & & 0.2 & 0 & 1 & 4 & -- & -- & -- \\
+ & & 0.4 & 0 & 0 & 5 & -- & -- & -- \\
+Square root & $\delta(2\sqrt{u}-1)$ & 0.05 & -- & -- & -- & -- & -- & 345 \\
+ & & 0.1 & 2 & 2 & 1 & 85 & 26 & 168 \\
+Tanh & $\delta[1+\tanh(u-1)]$ & 0.1 & 1 & 1 & 3 & 87 & 28 & 164 \\
+ & & 0.2 & 1 & 0 & 4 & -- & -- & -- \\
+Rational & $\delta(2-1/u)$ & 0.1 & 1 & 1 & 3 & 99 & 29 & 189 \\
+Hard cap & $\delta$ & 0.1 & 0 & 0 & 5 & -- & -- & -- \\
+ & & 0.2 & 1 & 0 & 4 & -- & -- & -- \\
+Uniform scaling & all levels by one factor & 0.1 & 1 & 0 & 4 & -- & -- & -- \\
+Asymmetric & $4\delta$ for cooling or heating & 0.1 & 0 & 0 & 5 & -- & -- & -- \\
+None & $d$ & & 0 & 0 & 5 & -- & -- & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Some limiting is essential, since none of the five difficult solves converged without it, but no function solved all of them (Table~\ref{tab:limiters}). The condensation limiter converged on the most, by one solve. In complete solutions, all the smooth functions with $\delta=0.1$ cost about the same at 1800~K. At 900~K the condensation limiter is the most expensive and the others differ little. At 2400~K, the condensation limiter needs about half as many iterations as the others with $\delta=0.1$, but the logarithmic limiter does as well once $\delta$ is halved. The five difficult solves were picked from the logarithmic limiter's solution of this same 2400~K model, so together these results are one favorable case. The limiter affects the cost largely through the search: when a solve fails, the search must try another boundary, and at 2400~K the number of solves ranged from 11 to 39 depending on the function and $\delta$. The completed solutions for each model in Table~\ref{tab:limiters} have the same convective zones.
+
+A grid of 80 models ($\Teff=900$--2400~K, $g=31$--3160~m\,s$^{-2}$, $\fsed=2$) gives a broader test. The condensation limiter needs more Jacobians in most models and far fewer in some expensive ones (Fig.~\ref{fig:cost}a). Those savings cannot be credited to the limiter alone, because nearly all of the expensive models had been run with an older RCB search for the logarithmic limiter. The two limiters used the same search only in 27 models with $g\le100$~m\,s$^{-2}$. There they always reached the same convective zones, and the condensation limiter was cheaper in only three. Four models run with different searches ended with different zones. Reliability did not improve either. With each limiter, about three quarters of the 80 models finished with consistent zones, meaning stable radiative layers and no downward convective flux.
+
+A likely reason that no function stands out is that the residual is close to linear only over a very small range. In a cloud layer, the linear prediction is already off by 40\% for a move of $10^{-3}$ in $\ln T$, well below both $\delta$ and $RT/L$, whereas a clear layer tolerates moves a hundred times larger with smaller errors (Fig.~\ref{fig:range}b). Every limiter tested therefore begins with steps that the Jacobian cannot predict in the cloud, and convergence probably depends on the solver's rule of halving a level's limit whenever its temperature reverses direction.
+
+The limiter is held fixed when the Jacobian in Table~\ref{tab:limiters} is formed. Including the limiter's derivative makes the Jacobian exact but made convergence worse. We tried this both with and without the first-order correction to the residual, and none of 43 attempts at the five difficult solves, using five of the limiters, converged. In complete solutions that kept the correction, the 1800~K model converged in about the same number of iterations and the 900~K model needed between slightly fewer and 60\% more, while each limited iteration cost a second Jacobian. The 2400~K model was still unfinished after 25~minutes, by which time each run had used nearly as many iterations as the original scheme needed in total. The probable cause is that a strongly limited level hardly responds to $x$, so an exact Jacobian asks for very large steps there. Holding the limiter fixed instead gives an ordinary Newton step from the limited temperatures.
+
+\section{What reduces the run time}
+
+\begin{figure}[htb]
+\centering
+\includegraphics[width=0.96\textwidth]{nlp_rcb_limiters_cost.pdf}
+\caption{Cost per model for $\fsed=2$ (panel b also includes one model with $\fsed=4$). (a) Jacobians needed with the logarithmic and condensation limiters, for the 75 models that finished with both. (b) Newton iterations with the previous and revised RCB searches, both using the condensation limiter, for the 32 models that finished with both. Points below the line favor the condensation limiter in (a) and the revised search in (b).}
+\label{fig:cost}
+\end{figure}
+
+In the grid runs with the condensation limiter, the iteration count follows the number of solves at fixed RCB and hardly depends on the number of iterations per solve. Searches for two convective zones account for two thirds of all iterations, and failed solves take nearly a quarter. These counts point to the search as the place to save time.
+
+The revised search therefore interpolates to find where the flux residual or $\nabla-\nad$ crosses zero, where the previous search bisected, and stops failing solves sooner. It needs fewer iterations in 28 of 32 models (Fig.~\ref{fig:cost}b), mostly because it makes fewer solves. It is not yet a safe replacement. Temperatures changed by more than 0.1\% in five models, by up to 1.8\%, and of the 36 models attempted before the test was stopped, three failed, one of which the previous search had solved.
+
+The cost of each iteration is dominated by the Jacobian. Differentiating the cloudy atmosphere's fluxes takes 57\% of the Jacobian time, and another 30\% goes to clear-sky flux derivatives needed only for the vertical mixing. The revised solver reuses the clear-sky part while temperatures change by less than 2\%. In the one test where this reuse left the iterations unchanged, it shortened the time spent on Jacobians by 12\%.
+
+\section{Solving for the convective zones directly}
+
+The search can be avoided because each layer satisfies one of two conditions. It is radiative, with balanced flux and $\nabla\le\nad$, or convective, with $\nabla=\nad$ and an upward convective flux. Once the residuals are linearized, these alternatives form a linear complementarity problem, which can be solved for the temperatures and the zones in the same Newton step. The solver no longer needs a sequence of solves at trial boundaries. This version also computes the vertical mixing from the cloudy fluxes, as PICASO does, which allows a direct comparison. 
+
+The free-zone solver uses the plain tanh limiter. Adding the condensation term made it fail, which is the only evidence so far on that limiter with PICASO's mixing, and it is unfavorable.
+
+\begin{table}[htb]
+\setlength{\belowcaptionskip}{6pt}
+\centering
+\caption{PICASO and the solver with free convective zones, using the same flux and Jacobian routines and starting from the same cloudless solution. Iterations are opacity updates for PICASO and Newton steps for the new solver. Errors are evaluated with the cloud recomputed at the final temperatures: the largest flux imbalance in radiative layers and the largest downward convective flux, both in units of $\sigma\Teff^4$, and the largest $\nabla-\nad$ in radiative layers. Times exclude compilation. PICASO reported convergence in all three models.}
+\label{tab:free}
+\small
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{llccccc}
+\toprule
+$\Teff$ (K), $g$ (m\,s$^{-2}$), $\fsed$ & Solver & Time (s) & Iterations & Flux imbalance & $\nabla-\nad$ & Downward flux \\
+\midrule
+900, 316, 4 & PICASO & 13.7 & 35 & $3.7\times10^{-3}$ & 0 & 0.055 \\
+ & Free zones & 7.0 & 14 & $3.5\times10^{-9}$ & 0 & 0.004 \\
+900, 31, 2 & PICASO & 17.7 & 44 & $2.0\times10^{-2}$ & 0 & 0.021 \\
+ & Free zones & 14.5 & 24 & $4.0\times10^{-9}$ & 0.002 & 0 \\
+1300, 316, 4 & PICASO & 7.6 & 14 & $8.9\times10^{-2}$ & 0.17 & 0.14 \\
+ & Free zones & 16.3 & 24 & $4.3\times10^{-10}$ & 0.0004 & 0.002 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+At 900~K the free-zone solver is faster than PICASO and takes fewer iterations, and its largest errors are smaller (Table~\ref{tab:free}). The two temperature profiles agree to within 0.4\%. At 1300~K PICASO stops sooner, but at a profile far from equilibrium, with a strongly superadiabatic radiative layer and a large downward convective flux. The two profiles there differ by up to 10\%, and the shorter time does not measure the cost of solving the problem. Such errors are common when PICASO reports convergence. In nine cloudy models where it did so, eight would require convection to carry more than 1\% of the total flux downward.
+
+The free-zone solver reaches flux balance in all three models, and its remaining errors probably come from requiring each layer to be wholly radiative or wholly convective. Its times were measured while other solves were running and PICASO's on a quiet machine, so they probably understate its advantage.
+
+Robustness is now the main obstacle. Seven of the eleven saved runs did not converge. In one, the zones settled just outside the allowed error, and in the other six the iteration had not converged after 40 steps. The earlier search converged on all seven, although with the clear-sky mixing, and where the free zones narrowly missed the allowed error, its own zones were also inconsistent. PICASO did not report convergence on the only one of the seven for which it was tried.
+
+These results favor work on the convective zones over further changes to the limiting function. Limiting is necessary for convergence with clouds, and condensation gives its scale a physical basis, but no limiting function was consistently cheaper, whereas reducing the number of trial boundaries lowered the cost in most models. Finding the zones and temperatures together removes those trials. The main remaining step is to make that approach converge as widely as the search, after which its speed can be tested on more than three models. It already gives cloudy profiles much closer to equilibrium than those PICASO accepts.
+
+\bibliographystyle{plainnat}
+\bibliography{../nlp_rcb_scheme}
+
+\end{document}

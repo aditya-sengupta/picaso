@@ -312,48 +312,10 @@ def _thermal_jacobian(T, P, wno, dwni, DTAU, W0, COSB, gauss_wts, ubar1, ang_w, 
     return Jlev, Jmid, Flev, Fmid
 
 
-def thermal_flux_jacobian(Atmosphere, OpacityWEd, OpacityNoEd, ScatteringPhase, Disco, Opagrid,
-                          T=None, do_holes=False, fhole=0.0, hole_OpacityWEd=None, hole_OpacityNoEd=None,
-                          nblocks=1, return_flux=False, compute_flux=None):
-    """
-    Exact d(flux_net_ir)/dT and d(flux_net_ir_layer)/dT (each nlevel x nlevel, rows = levels /
-    layer midpoints, columns = level temperatures) for climate.get_fluxes' thermal branch.
-    nblocks > 1 splits the wavenumbers into that many blocks run in parallel (numba threads).
-    return_flux=True also returns flux_net_ir and flux_net_ir_layer (length nlevel) at T, from the
-    same pass; compute_flux=False (with return_flux) skips computing them (zeros are returned).
-    """
-    want = bool(return_flux if compute_flux is None else compute_flux)
-    T = np.ascontiguousarray(Atmosphere.t_level if T is None else T, dtype=float)
-    P = np.ascontiguousarray(Atmosphere.p_level, dtype=float)
-    ng, nt = Disco.ng, Disco.nt
-    sym = 1.0 if nt == 1 else 1.0 / (2 * np.pi)
-    ang_w = np.outer(np.asarray(Disco.gweight, float), np.asarray(Disco.tweight, float)) * sym
-    ubar1 = np.ascontiguousarray(np.asarray(Disco.ubar1, float).reshape(ng, nt))
-    args = (P, np.asarray(Opagrid.wno, float), np.asarray(Opagrid.delta_wno, float))
-    gw = np.asarray(Opagrid.gauss_wts, float)
-    sr = float(np.asarray(ScatteringPhase.surf_reflect).ravel()[0]) if np.ndim(ScatteringPhase.surf_reflect) else float(ScatteringPhase.surf_reflect)
-    Jlev, Jmid, Flev, Fmid = _thermal_jacobian(T, *args, np.ascontiguousarray(OpacityNoEd.DTAU), np.ascontiguousarray(OpacityWEd.W0_no_raman),
-                                               np.ascontiguousarray(OpacityNoEd.COSB), gw, ubar1, ang_w, sr, nblocks,
-                                               want)
-    if do_holes:
-        Jl_c, Jm_c, Fl_c, Fm_c = _thermal_jacobian(T, *args, np.ascontiguousarray(hole_OpacityNoEd.DTAU),
-                                                   np.ascontiguousarray(hole_OpacityWEd.W0_no_raman),
-                                                   np.ascontiguousarray(hole_OpacityNoEd.COSB), gw, ubar1, ang_w, sr, nblocks,
-                                                   want)
-        Jlev = (1 - fhole) * Jlev + fhole * Jl_c
-        Jmid = (1 - fhole) * Jmid + fhole * Jm_c
-        Flev = (1 - fhole) * Flev + fhole * Fl_c
-        Fmid = (1 - fhole) * Fmid + fhole * Fm_c
-    if return_flux:
-        return Jlev, Jmid, Flev, Fmid
-    return Jlev, Jmid
-
-
-# ---------------------------------------------------------------- for climate.t_start (nopython)
 def jacobian_context(Atmosphere, OpacityWEd, OpacityNoEd, ScatteringPhase, Disco, Opagrid,
                      do_holes=False, fhole=None, hole_OpacityWEd=None, hole_OpacityNoEd=None):
     """
-    Pack everything thermal_flux_jacobian needs except T into a tuple of arrays/floats that a
+    Pack everything the frozen-opacity Jacobian needs except T into a tuple of arrays/floats that a
     nopython function (climate.t_start) can take as an argument. Opacities are frozen inside
     t_start, so this is built once per t_start call (in climate.profile).
     """
@@ -831,7 +793,7 @@ def _blackbody_integrated(T, wave, dwave):
 def thermal_flux_jacobian_full(Atmosphere, OpacityWEd, OpacityNoEd, ScatteringPhase, Disco, Opagrid,
                                dDTAU, dW0, dCOSB, T=None, nblocks=1, return_flux=False):
     """
-    As thermal_flux_jacobian, plus the optical properties' temperature dependence: dDTAU, dW0,
+    As the frozen-opacity Jacobian, plus the optical properties' temperature dependence: dDTAU, dW0,
     dCOSB have shape (nlayer, nwno, ngauss, 2) (derivatives of each layer's DTAU, W0_no_raman,
     COSB with respect to its upper [..., 0] and lower [..., 1] level temperature).
     return_flux=True also returns flux_net_ir and flux_net_ir_layer at T.

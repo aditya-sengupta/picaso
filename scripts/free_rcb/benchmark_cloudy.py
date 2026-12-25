@@ -99,7 +99,7 @@ def run_picaso(bundle):
                 T_hist=np.array([x[2] for x in trace]), nstr_hist=np.array([x[3] for x in trace]))
 
 
-def run_new(bundle, T0, rcb_layer, zones=False, two_zones=False, zone_options=None):
+def run_new(bundle, T0, rcb_layer, two_zones=False):
     import picaso.rcb_nlp as rn
     trace = []
     with CompileClock() as clock:
@@ -112,16 +112,12 @@ def run_new(bundle, T0, rcb_layer, zones=False, two_zones=False, zone_options=No
                           info.get('frozen', 0)))
         rn.RCBPressureSystem.on_iterate = staticmethod(on_iterate)
         clouds = rn.VirgaClouds(bundle, AdiabatBundle)
-        if zones:
-            out = rn.solve_rce_zones(bundle, opacity_ck, T0, rcb_layer, cd.adiabat, verbose=True, clouds=clouds,
-                                     **(zone_options or {}))
-        else:
-            out = rn.solve_rce(bundle, opacity_ck, T0, rcb_layer, cd.adiabat, verbose=True, clouds=clouds,
-                               two_zones=two_zones)
+        out = rn.solve_rce(bundle, opacity_ck, T0, rcb_layer, cd.adiabat, verbose=True, clouds=clouds,
+                           two_zones=two_zones)
         wall_raw, wall = clock.now()
-    extra = (dict(nstr=np.array(out['nstr']), rcb_layer=int(out['rcb_layer'])) if zones or two_zones else
+    extra = (dict(nstr=np.array(out['nstr']), rcb_layer=int(out['rcb_layer'])) if two_zones else
              dict(rcb_layer=int(out['rcb_layer'] if out['f'] == 0 else out['rcb_layer'] + 1), P_rcb=out['P_rcb']))
-    if not (zones or two_zones):
+    if not two_zones:
         extra['nstr'] = np.array([0, extra['rcb_layer'], len(T0) - 2, 0, 0, 0])
     return dict(T=out['temperature'], wall=wall, wall_raw=wall_raw, converged=int(out['converged']), **extra,
                 jacobians=out['jacobians'], cloud_updates=out['cloud_updates'],
@@ -421,9 +417,7 @@ def report(model, solver, P, res, ev):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--model')
-    ap.add_argument('--solver', choices=['picaso', 'new', 'zones', 'two'])
-    ap.add_argument('--quirks', action='store_true',
-                    help="zones solver: find_strat's stale adiabat and empty zone opening (saved as zones_quirks)")
+    ap.add_argument('--solver', choices=['picaso', 'new', 'two'])
     ap.add_argument('--other', default='new', help='animation: the solver shown against PICASO')
     ap.add_argument('--name', default='cloudy_benchmark', help='animation: output name')
     ap.add_argument('--animate', nargs='+')
@@ -459,7 +453,7 @@ def main():
         db_rcb = cd.egp_rcb_layer(cd.egp_zones(stem))
         bundle, P, T_db = setup(args.model, db_rcb)
     tag = {'nc': '_nc', 'f': '', 'cloudless': '_cl'}[args.start]
-    path = os.path.join(OUT, f'{args.model}_{args.solver}{"_quirks" if args.quirks else ""}{tag}.npz')
+    path = os.path.join(OUT, f'{args.model}_{args.solver}{tag}.npz')
     if args.reevaluate:
         old = dict(np.load(path, allow_pickle=True))
         ev = evaluate(bundle, old['T'], P, old['nstr'])
@@ -474,8 +468,7 @@ def main():
     if args.solver != 'picaso':
         print(f'{args.solver} solver: starts from level {start}', flush=True)
     res = (run_picaso(bundle) if args.solver == 'picaso' else
-           run_new(bundle, T_db, start, args.solver == 'zones', args.solver == 'two',
-                   dict(stale_adiabat=True, open_empty=True) if args.quirks else None))
+           run_new(bundle, T_db, start, args.solver == 'two'))
     print(f"RESULT {args.model} {args.solver}: converged {res['converged']}, wall {res['wall']:.1f} s "
           f"excluding numba compilation ({res['wall_raw']:.1f} s raw), "
           f"RCB layer {res['rcb_layer']}, {len(res['t'])} recorded iterates", flush=True)

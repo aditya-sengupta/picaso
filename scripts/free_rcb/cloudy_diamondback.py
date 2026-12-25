@@ -92,9 +92,6 @@ def main():
     ap.add_argument('--start', default='nc', choices=['nc', 'f3'], help="start from Diamondback's "
                     "cloudless profile (nc) or its cloudy solution (f3)")
     ap.add_argument('--out', default=None)
-    ap.add_argument('--cloud-jac', default='analytic', choices=['analytic', 'fd', 'none'],
-                    help="the cloud's part of the Jacobian: forward sensitivities of virga (analytic), "
-                         "one virga call per level (fd), or the cloud held fixed (none)")
     args = ap.parse_args()
     m = re.match(r't(\d+)g(\d+)f(\d+)', args.model)
     teff, grav, fsed = int(m[1]), int(m[2]), int(m[3])
@@ -112,7 +109,7 @@ def main():
     fast_virga.install()
     bundle = make_bundle(teff, grav, P, T0, SHALLOW_START)
     bundle.virga(condensates=CONDENSATES, directory=VIRGA_DIR, fsed=fsed, mh=1, verbose=False)
-    clouds = VirgaClouds(bundle, AdiabatBundle, jacobian=False if args.cloud_jac == 'none' else args.cloud_jac)
+    clouds = VirgaClouds(bundle, AdiabatBundle)
     trace = []
     record_iterates(clouds, trace)
 
@@ -120,21 +117,19 @@ def main():
     out = solve_rce(bundle, opacity_ck, T0, SHALLOW_START, adiabat, verbose=True, clouds=clouds)
     wall = time.perf_counter() - t0
     T = out['temperature']
-    n1 = out['rcb_layer'] if out['f'] == 0 else out['rcb_layer'] + 1   # first convective level
 
     # checks with chemistry and the cloud recomputed at the final T
-    fr = clouds.attach(*clouds.update(bundle, opacity_ck, T))
-    r = fr(T)
+    e = out['model'].errors(T, out['nstr'])               # Kzz from the cloudy fluxes, as PICASO's
+    r, at = e['r'], out['model'].at
     d = np.diff(np.log(T)) / np.diff(np.log(P)) - adiabat.layer(T, P)[0]
-    _, kz, nstr, cld = clouds.last
+    kz, cld = at['kz'], at['cld']
     opd = np.asarray(cld['opd_per_layer'])
     blocks = convective_blocks(d, 1e-6)
     print(f"\nconverged {out['converged']}  max|G| {out['max_abs_G']:.1e}  wall {wall:.1f} s  "
-          f"(virga updates {out['cloud_updates']}, {out['cloud_time']:.1f} s)", flush=True)
+          f"(virga updates {out['cloud_updates']})", flush=True)
     print(f"P_rcb {out['P_rcb']:.4g} bar, RCB layer {out['rcb_layer']} (f {out['f']:.3f}); "
-          f"Newton its {out['newton_its']}, Jacobians {out['jacobians']}, rebuilds {out['chemistry_rebuilds']}")
-    print(f"radiative zone: max|r| {np.max(np.abs(r[:n1 + 1])):.1e}, max(nabla - nabla_ad) {np.max(d[:n1]):+.2e} "
-          f"(> 0 would need a detached convective zone)")
+          f"Newton its {out['newton_its']}, Jacobians {out['jacobians']}")
+    print(f"radiative layers: max|r| {e['flux']:.1e}, max(nabla - nabla_ad) {out['max_dnabla_rad']:+.2e}; zones {out['nstr']}")
     print(f"layers with nabla >= nabla_ad - 1e-6: {blocks}")
     print(f"cloud: max opd per layer {opd.max():.2f} at layer {np.unravel_index(opd.argmax(), opd.shape)[0]}, "
           f"total column opd (max over wavelength) {opd.sum(axis=0).max():.1f}")

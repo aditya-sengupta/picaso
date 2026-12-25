@@ -65,14 +65,22 @@ def evaluate(bundle, T, P, nstr=None):
     """
     Our residual with the cloud and chemistry recomputed at T (no lag, no averaging). The cloud's
     Kzz uses the convective zones nstr (PICASO's layout) if given, else one zone from the deepest
-    convective block.
+    convective block; its fluxes are the cloudy atmosphere's, as in PICASO, with that loop converged
+    ('loop': its remaining error). With a star: the clear-sky fluxes, as solve_rce then uses.
     """
     from picaso.rcb_nlp import VirgaClouds, FluxResidual
-    cl = VirgaClouds(bundle, AdiabatBundle, jacobian=False)
+    cl = VirgaClouds(bundle, AdiabatBundle)
     d = np.diff(np.log(T)) / np.diff(np.log(P)) - cd.adiabat.layer(T, P)[0]
     blocks = cd.convective_blocks(d, 1e-3)
     cl.rcb_layer = (tuple(int(k) for k in nstr) if nstr is not None
                     else blocks[-1][0] if blocks else len(T) - 2)
+    if not FluxResidual.from_bundle(bundle, opacity_ck, temperature=T).compute_reflected:
+        from picaso.rce_free_zones import CloudyModel
+        z = cl.rcb_layer if isinstance(cl.rcb_layer, tuple) else (0, cl.rcb_layer, len(T) - 2, 0, 0, 0)
+        M = CloudyModel(bundle, opacity_ck, T, VirgaClouds(bundle, AdiabatBundle), cd.adiabat)
+        e = M.errors(T, z)
+        return dict(r=e['r'], d=d, blocks=blocks, opd=np.asarray(M.at['cld']['opd_per_layer']).mean(axis=1), kz=M.at['kz'],
+                    loop=e['loop'], flux_error=e['flux'], unstable=e['unstable'], convective=e['convective'])
     clear, cld0 = cl.update(bundle, opacity_ck, T)
     fr = cl.attach(clear, cld0)
     if clear.compute_reflected:                   # a star: the starlight in the cloudy atmosphere at T

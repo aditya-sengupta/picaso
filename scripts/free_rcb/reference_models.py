@@ -22,8 +22,9 @@ from picaso.climate import make_adiabat_bundle
 PICASO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 RESTART = os.path.join(PICASO_ROOT, 'data', 'unified_restart')
 
+FEH = float(os.environ.get('RCB_FEH', 0.0))      # [M/H] of every bundle made here (opacities and chemistry)
 ck_db = os.path.join(os.environ['picaso_refdata'], 'opacities', 'preweighted',
-                     'sonora_2121grid_feh0.0_co0.46.hdf5')
+                     f'sonora_2121grid_feh{FEH}_co0.46.hdf5')
 opacity_ck = jdi.opannection(ck_db=ck_db, method='preweighted')
 
 _cp = json.load(open(os.path.join(os.environ['picaso_refdata'], 'climate_INPUTS',
@@ -47,7 +48,7 @@ def make_bundle(tint, grav, pressure, temperature, nstr1):
     bundle.gravity(gravity=grav, gravity_unit=u.Unit('m/(s**2)'))
     bundle.effective_temp(tint)
     bundle.inputs_climate(temp_guess=np.copy(temperature), pressure=pressure, rcb_guess=nstr1, rfacv=0.0)
-    bundle.atmosphere(mh=1, cto_relative=1, chem_method='visscher')
+    bundle.atmosphere(mh=10 ** FEH if FEH else 1, cto_relative=1, chem_method='visscher')
     return bundle
 
 

@@ -16,7 +16,7 @@ from .flux_jacobian import jacobian_context, jacobian_from_context, thermal_net_
 #   'fd'       : (default) one get_fluxes call per perturbed radiative level.
 #   'analytic' : with opacities fixed the thermal net flux is linear in the Planck source, so the
 #                perturbed fluxes are F_old + J @ (T_perturbed - T_old), with J the exact
-#                d(flux)/dT from flux_jacobian.thermal_flux_jacobian (computed once per iteration).
+#                d(flux)/dT from flux_jacobian.jacobian_from_context (computed once per iteration).
 #                The convective-layer rebuild and del_t are unchanged.
 # These are read at run time by `profile` (plain Python), which passes t_start a
 # `jacobian_context` (None for 'fd'). t_start itself is nopython and cached, so it must not read

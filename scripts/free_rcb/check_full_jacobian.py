@@ -4,9 +4,8 @@ optical properties through chemistry/opacity tables) against finite differences 
 coupled residual (chemistry and opacities recomputed at every perturbed T).
 
   1. locality: perturbing level k changes only layers k-1 and k
-  2. the full kernel with zero property derivatives reproduces the frozen-opacity Jacobian
-  3. optical_derivatives is insensitive to its step
-  4. full Jacobian vs central differences of CoupledFluxResidual, column by column
+  2. optical_derivatives is insensitive to its step
+  3. full Jacobian vs central differences of CoupledFluxResidual, column by column
 
 Usage: python check_full_jacobian.py [tint grav ...]   (default 1000 1000 2000 100)
 """
@@ -17,7 +16,6 @@ import numpy as np
 
 from reference_models import load_restart, make_bundle, opacity_ck
 from picaso.rcb_nlp import CoupledFluxResidual
-from picaso.flux_jacobian import thermal_flux_jacobian_full
 
 
 def colmax(A):
@@ -54,17 +52,7 @@ def check(tint, grav, fd_rel=1e-4):
     if leaked:
         print(f"  !! non-local dependence, max relative change {leaked:.1e}")
 
-    # 2. zero property derivatives == frozen-opacity analytic Jacobian
-    fr = cr._at(T)
-    z = [np.zeros(b.shape + (2,)) for b in base]
-    Jl, Jm = thermal_flux_jacobian_full(fr.Atmosphere, fr.OpacityWEd, fr.OpacityNoEd, fr.ScatteringPhase,
-                                        fr.Disco, fr.Opagrid, *z, T=T)
-    J0 = np.vstack([Jl[:1], Jm[:-1]]) * fr.rfaci / fr.norm
-    Ja = cr.jacobian(T, method='analytic')
-    print(f"  zero-derivative kernel vs frozen-opacity Jacobian: max rel diff "
-          f"{np.max(np.abs(J0 - Ja)) / np.max(np.abs(Ja)):.1e}")
-
-    # 3. step sensitivity of the optical-property derivatives
+    # 2. step sensitivity of the optical-property derivatives
     t0 = time.perf_counter()
     d4 = cr.optical_derivatives(T, rel_step=1e-4)
     t_opt = time.perf_counter() - t0
@@ -74,9 +62,9 @@ def check(tint, grav, fd_rel=1e-4):
         print(f"  optical derivatives, step {rs:.0e} vs 1e-4: max rel diff "
               f"dtau {rel[0]:.1e}, w0 {rel[1]:.1e}, cosb {rel[2]:.1e}")
 
-    # 4. full Jacobian vs central differences of the coupled residual
+    # 3. full Jacobian vs central differences of the coupled residual
     t0 = time.perf_counter()
-    Jf = cr.jacobian(T, method='full')
+    Jf = cr.jacobian(T)
     t_full = time.perf_counter() - t0
     Jfd = np.empty((nlev, nlev))
     t0 = time.perf_counter()
@@ -88,15 +76,12 @@ def check(tint, grav, fd_rel=1e-4):
     t_fd = time.perf_counter() - t0
     scale = colmax(Jfd)
     err_full = colmax(Jf - Jfd) / scale
-    err_frozen = colmax(Ja - Jfd) / scale
     print(f"  coupled Jacobian, error per column relative to the column's max entry:")
     print(f"    full   : max {err_full.max():.1e}, median {np.median(err_full):.1e} (worst column {err_full.argmax()})")
-    print(f"    frozen : max {err_frozen.max():.1e}, median {np.median(err_frozen):.1e}")
-    print(f"  Newton direction (J^-1 r) vs FD Jacobian's: full {_dir_err(Jf, Jfd, cr(T)):.1e}, "
-          f"frozen {_dir_err(Ja, Jfd, cr(T)):.1e}")
+    print(f"  Newton direction (J^-1 r) vs FD Jacobian's: {_dir_err(Jf, Jfd, cr(T)):.1e}")
     print(f"  time: full Jacobian {t_full:.1f} s (property derivatives {t_opt:.1f} s), "
           f"central differences {t_fd:.1f} s")
-    return err_full, err_frozen
+    return err_full
 
 
 def _dir_err(J, Jref, r):

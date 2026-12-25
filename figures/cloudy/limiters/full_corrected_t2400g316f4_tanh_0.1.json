@@ -1,0 +1,1 @@
+{"model": "t2400g316f4", "variant": "tanh:0.1", "status": "capped", "wall": 1504.3827450275421, "iterates": 177, "limited": 162, "frozen": 0, "mode": "corrected", "singular": 0, "extra_jac": 155}

@@ -4,7 +4,7 @@ PICASO's climate() and the new solver on one model, with the same Jacobian and f
     python animate_matched.py figures/cloudy/iterations/matched/t1200g3160f2 [--seconds 35]
 
 Reads <base>_picaso_cl.npz (time_picaso.py), <base>_two_cl.npz and <base>_iterates.npz (record_iterations.py), which should have
-been run side by side; writes <base>_matched.mp4 and _matched_final.png. At wall time t each solver shows the last
+been run side by side, or all three from record_matched.py; writes <base>_matched.mp4 and _matched_final.png. At wall time t each solver shows the last
 profile it had finished by t: PICASO's after each opacity update, the new solver's at each Newton iterate.
 """
 import argparse
@@ -51,9 +51,17 @@ A = dict(t=np.r_[0, p['t']], T=np.vstack([p['T_db'], p['T_hist']]), c=np.vstack(
          end=float(p['wall']), ok=int(p['converged']))
 B = dict(t=np.r_[0, b['t']], T=np.vstack([b['T_db'], z['v']]), c=np.vstack([1 - z['f'][:1], 1 - z['f']]), end=float(b['wall']),
          ok=int(b['converged']), x=np.vstack([b['T_db'], z['T']]), lim=np.vstack([np.zeros((1, nl), bool), z['limited']]))
-for q, fin in ((A, p['T']), (B, b['T'])):
+# distance from each solver's own answer, or from the new solver's if PICASO did not converge
+assert B['ok'], 'the new solver did not converge'
+gap = np.abs(p['T'] / b['T'] - 1).max()
+for q, fin in ((A, p['T'] if A['ok'] else b['T']), (B, b['T'])):
     q['err'] = np.maximum(np.abs(q['T'] / fin - 1).max(axis=1), 1e-8)
+ERR = (f"Largest |ΔT|/T from its own answer (the answers differ by up to {100 * gap:.1f}%)" if A['ok'] else
+       "Largest |ΔT|/T from the converged profile (new solver's)")
 tend = max(A['end'], B['end'])
+digits = 0 if tend > 60 else 1
+for q, y in ((A, p), (B, b)):               # flux error of the answer, if scored (record_matched.py)
+    q['flux'] = f", flux error {float(y['flux_max']):.0e}" if 'flux_max' in y.files else ''
 
 plt.rcParams.update({'font.size': 11, 'axes.edgecolor': '#b5b5b5', 'axes.labelcolor': INK, 'xtick.color': MUTED, 'ytick.color': MUTED,
                      'axes.spines.top': False, 'axes.spines.right': False, 'font.family': 'sans-serif'})
@@ -90,7 +98,7 @@ for m, q, cc, title in ((ma, A, CPIC, 'PICASO: convective layers'), (mb, B, CNEW
         m.pcolormesh(te, Pe, img, zorder=1)
         m.legend(handles=[Patch(color=LIM, label='limited')], loc='upper right', frameon=False, fontsize=9)
 er.set(yscale='log', xlim=(0, tend * 1.01), ylim=(5e-9, 3), xlabel='wall time (s)')
-er.set_title("Largest |ΔT|/T from each solver's own final answer", loc='left', fontsize=11, color=INK)
+er.set_title(ERR, loc='left', fontsize=11, color=INK)
 er.grid(axis='y', color='#ececec', lw=.8)
 er.set_axisbelow(True)
 lines = [er.plot([], [], color=c, lw=1.6, drawstyle='steps-post')[0] for c in (PIC, NEW)]
@@ -112,7 +120,8 @@ def draw(t):
         ln.set_data(np.r_[q['t'][:k + 1], min(t, q['end'])], np.r_[q['err'][:k + 1], q['err'][k]])
         done = t >= q['end']
         name = 'PICASO' if q is A else 'new solver'
-        s.set_text(f'{name}: ' + ((f'converged at {q["end"]:.0f} s' if q['ok'] else f'stopped, not converged, at {q["end"]:.0f} s') if done
+        word = 'reports convergence' if q is A else 'converged'
+        s.set_text(f'{name}: ' + ((f'{word} at {q["end"]:.{digits}f} s{q["flux"]}' if q['ok'] else f'stopped, not converged, at {q["end"]:.{digits}f} s{q["flux"]}') if done
                                   else f'{unit} {k} of {len(q["t"]) - 1}'))
         if q is B:
             m = q['lim'][k] & (not done)
@@ -122,7 +131,7 @@ def draw(t):
         c.set_x(t)
     for w in now:
         w.set_xdata([t, t])
-    clock.set_text(f'{t:.0f} s')
+    clock.set_text(f'{t:.{digits}f} s')
 
 
 if a.still is not None:

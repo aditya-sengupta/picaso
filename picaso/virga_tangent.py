@@ -671,16 +671,6 @@ def coefficients(out):
     return np.stack([out['dlnrg'][src, ig], out['dlnndz'][src, ig]], axis=2)
 
 
-def dense_tangent(out):
-    """d(opd, w0, g0)/dx as (3, nz, nwave, K), for checks."""
-    c = coefficients(out)
-    return np.einsum('jgpqw,jgpk->qjwk', out['basis'], c)
-
-
-# ---------------------------------------------------------------------------------------------
-# PICASO's mixing-length Kzz (climate.get_kzz) with tangents
-# ---------------------------------------------------------------------------------------------
-
 def kzz_tangent(grav, tidal, flux_net_ir_layer, f_sum, Adiabat, nstr, t_level, p_level_bar,
                 mmw_layer, dtdp, dT, dflux_layer, df_sum, grad_fn):
     """

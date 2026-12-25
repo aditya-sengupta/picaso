@@ -5,10 +5,10 @@ See nlp_rcb_formulation.md and nlp_rcb_progress.md at the repo root.
 - FluxResidual: the radiative flux residual r(T) with frozen opacities, in t_start's layout
 - AdiabatBilinear: exactly PICASO's did_grad_cp lookup, with its piecewise derivatives
 - RCBPressureSystem: G(ln T; s) = 0, continuous in the RCB log-pressure s, and its Newton solve
-- RCBPressureNLP: the same problem as one full-space IPOPT solve (max s subject to stability)
 - solve_rcb_pressure: the reduced-space search, bracketing the RCB level from a shallow start
 - CoupledFluxResidual: r(T) with chemistry and opacities recomputed at T
 - VirgaClouds: optional self-consistent virga clouds, recomputed with the chemistry at every T
+- solve_rcb_two_zones: after the RCB, one radiative window inside the convective zone
 - solve_rce: everything together
 """
 import time
@@ -26,38 +26,31 @@ T_MAX = 5199.9        # upper temperature limit on solver iterates (K), as in ma
 SHALLOW_START = 40    # starting RCB level for the bracketing search (above any expected RCB)
 MAX_DLNT = 0.3        # Newton step cap, max |d ln T|
 WALK_TOL = 1e-4       # |G| tolerance for trial levels of the RCB search
-# Trial solves stop at TRIAL_FACTOR * WALK_TOL (refinements, at 0.1 G_tol): a trial only decides a
-# level good or bad, and a decision within MARGIN_FACTOR * WALK_TOL of 0 is re-solved to G_tol.
-TRIAL_FACTOR = 1.0
+# Trial solves stop at WALK_TOL (refinements, at 0.1 G_tol): a trial only decides a level good or bad, and a
+# decision within MARGIN_FACTOR * WALK_TOL of 0 is re-solved to G_tol.
 # Limited Newton reuses its device Jacobian dr/dT (with a "good" Broyden update from the change in
 # r it has just evaluated) while limiting is inactive and the last step cut max|G| by at least
 # 1/REUSE_RATIO; otherwise it evaluates it afresh. Convergence is judged on the exact residual.
 REUSE_RATIO = 0.25
 # The starlight's T-derivative (VisibleJacobian): forward differences of the visible fluxes at a
 # step of VIS_REL_STEP T_k; levels whose layers get less than VIS_SKIP of the top's starlight are
-# skipped. VISIBLE_JACOBIAN = False leaves the starlight out of the Jacobian (held fixed).
+# skipped.
 VIS_REL_STEP = 1e-4
 VIS_SKIP = 1e-10
-VISIBLE_JACOBIAN = os.environ.get('RCB_VISIBLE_JACOBIAN', '1') == '1'
-# The cloud tangent's Kzz part includes Kzz's dependence on the clear-sky convective flux, which
-# costs a whole clear-sky flux Jacobian per cloud tangent; False leaves that term out (the
-# Jacobian is then approximate; convergence is still judged on the exact residual).
 # The clear-sky flux Jacobian in Kzz's tangent (30 % of a cloudy Jacobian) depends on the gas only and varies slowly: it is
 # kept until some level has moved by more than this in ln T. It enters the Jacobian only, never the residual.
 KZZ_FLUX_LAG = float(os.environ.get('RCB_KZZ_FLUX_LAG', 0.02))
-KZZ_FLUX_TANGENT = os.environ.get('RCB_KZZ_FLUX_TANGENT', '1') == '1'
 TANGENT_REUSE = 1e-3
 START_STEP = 4        # levels to move the RCB search's start down when Newton fails there
 DEEP_PRED_MAX = 0.2   # largest |d ln T| the deep check's tangent predictor may move a level
 # Clouds. The virga cloud is discontinuous in T: a layer has no condensate until T crosses its
 # condensation curve, and get_kzz's flux-ratio clamps switch Kzz by large factors.
-# LIMITED_NEWTON (the default with clouds; RCBPressureSystem.solve_limited): Newton with limiting
+# RCBPressureSystem.solve_limited (used whenever there are clouds): Newton with limiting
 # of the device temperatures, as junction voltages are limited in circuit simulation (pnjlim).
 # The flux residual (chemistry, opacities, cloud) is evaluated at limited level temperatures v.
 # Each level moves at most ~T_LIMIT in ln T per iteration, with larger moves compressed
 # logarithmically. The residual is corrected to first order back to the iterate, with the
 # Jacobian J_v dh/dx.
-LIMITED_NEWTON = True
 T_LIMIT = 0.1
 # Each level's limit shrinks by LIMIT_SHRINK whenever its move reverses direction, and grows back by
 # LIMIT_GROW, up to T_LIMIT, when it does not. A 2-cycle across a discontinuity of the cloud then
@@ -87,20 +80,14 @@ STALL_ITS = 12
 FLAT_ITS = 4
 # Two earlier stops. A trial solve (RCBPressureSystem.near_ok) whose max|G| has not halved in NEAR_ITS iterations is accepted if its
 # best iterate's exact residual is below NEAR_FACTOR times the tolerance: it only has to decide a level, and that decision then
-# needs a margin NEAR_FACTOR times larger. A solve is given up after WILD_ITS iterations without halving, not STALL_ITS,
+# needs a margin NEAR_FACTOR times larger. A trial solve is given up after WILD_ITS iterations without halving, not STALL_ITS
+# (not a first solve or a refinement: the whole search fails with those),
 # if limiting has cut the requested step by more than WILD_MOVE in ln T three times running.
 NEAR_ITS = 3
 NEAR_FACTOR = 5.0
 WILD_ITS = 8
 WILD_MOVE = 0.3
 FLAT_RTOL = 1e-3
-# With LIMITED_NEWTON = False, cloudy solves use the line-search Newton/Broyden solve, with the
-# step capped at CLOUD_MAX_DLNT. CLOUD_LIMIT optionally limits only the cloud's input there: an
-# anchor that moves at most CLOUD_LIMIT per step, continued to first order beyond it
-# (RCBPressureSystem._line_search). At 0.02-0.1 that stalled on t1200g100f4 and t1400g3160f1,
-# because the iterate outran the anchor. inf (off) gives every trial point its exact cloud.
-CLOUD_MAX_DLNT = 0.1
-CLOUD_LIMIT = np.inf
 MARGIN_FACTOR = 20.0  # re-solve a level to G_tol when its decision is within this * WALK_TOL of 0
 S_TOL = 1e-3          # in-layer bisection tolerance, as a fraction of the layer's width in ln P
 MAX_HALVINGS = 8      # step halvings in s along the path (bracket trials: BRACKET_HALVINGS)
@@ -242,36 +229,6 @@ class FluxResidual:
             self._cache_val = np.concatenate([[flux_net[0]], flux_net_midpt]) / self.norm
         return self._cache_val.copy()
 
-    def jacobian(self, T, method='fd'):
-        """
-        dr/dT (nlevel x nlevel). method='fd': forward differences with step max(1e-4 T, 3 K), as
-        in t_start. method='analytic': exact (flux_jacobian.thermal_flux_jacobian); it also
-        returns the fluxes, which seed r(T) when it isn't cached.
-        """
-        T = np.asarray(T, dtype=float)
-        if method == 'analytic':
-            from .flux_jacobian import thermal_flux_jacobian
-            want = T.tobytes() != self._cache_key
-            Jlev, Jmid, Flev, Fmid = thermal_flux_jacobian(
-                self.Atmosphere, self.OpacityWEd, self.OpacityNoEd, self.ScatteringPhase, self.Disco,
-                self.Opagrid, T=T, do_holes=self.do_holes, fhole=self.fhole or 0.0,
-                hole_OpacityWEd=self.holes[0], hole_OpacityNoEd=self.holes[1],
-                return_flux=True, compute_flux=want)
-            if want:
-                self._seed(T, Flev, Fmid)
-            return self.rfaci * _assemble(Jlev, Jmid) / self.norm
-        if method != 'fd':
-            raise ValueError(method)
-        r0 = self(T)
-        J = np.empty((self.nlevel, self.nlevel))
-        for k in range(self.nlevel):
-            dT = max(1e-4 * T[k], 3.0)
-            Tp = T.copy()
-            Tp[k] += dT
-            J[:, k] = (self(Tp) - r0) / dT
-        self(T)                                  # restore the cache to the base point
-        return J
-
 
 class AdiabatBilinear:
     """
@@ -360,8 +317,6 @@ class RCBPressureSystem:
 
     def __init__(self, fr, adiabat):
         self.fr, self.adiabat = fr, adiabat
-        # flux Jacobian: 'full' (with d(opacity)/dT) for a coupled residual, else frozen-opacity
-        self.jacobian_method = 'full' if isinstance(fr, CoupledFluxResidual) else 'analytic'
         self.P = np.asarray(fr.pressure, dtype=float)
         self.lnP = np.log(self.P)
         self.dlnP = np.diff(self.lnP)
@@ -374,7 +329,6 @@ class RCBPressureSystem:
         self._jac_cache = None                # (T, dr/dT, zone hint) of the latest limited-Newton Jacobian
         self.verbose = False                  # per-iteration output from solve(); solve_rcb_pressure sets it
         self.discontinuities = []             # solve_limited stops on a jump of r (with where and both sides)
-        self.zones = None                     # fixed convective zones (set_zones), instead of s
         self.window = None                    # [s1, s2, s3]: two zones from three boundaries (set_window)
         self.moving = 0                       # which boundary the solver's s stands for
         opagrid = getattr(getattr(fr, '_fr', None) or fr, 'Opagrid', None)
@@ -382,25 +336,6 @@ class RCBPressureSystem:
 
     def clip(self, lnT):
         return np.clip(lnT, *self.lnT_bounds)
-
-    def set_zones(self, nstr):
-        """
-        Fix the convective zones instead of the continuous RCB (solve_zones): nstr in PICASO's
-        layout (t_start / find_strat): one zone, layers nstr[1] .. nstr[2] convective; two zones,
-        layers nstr[1] .. nstr[3]-1 and nstr[4] .. nstr[5] (t_start makes level nstr[3]+1 radiative);
-        None returns to the continuous RCB pressure s.
-        """
-        if nstr is None:
-            self.zones = None
-            return
-        nstr = tuple(int(k) for k in nstr)
-        conv = np.zeros(self.N - 1, dtype=bool)
-        if nstr[3] != 0:            # t_start: radiative levels 0..nstr[1] and nstr[3]+1..nstr[4]
-            conv[nstr[1]:nstr[3]] = True
-            conv[nstr[4]:nstr[5] + 1] = True
-        else:                       # radiative levels 0..nstr[1]
-            conv[nstr[1]:nstr[2] + 1] = True
-        self.zones = (nstr, conv)
 
     def set_window(self, bounds=None, moving=0):
         """
@@ -414,12 +349,9 @@ class RCBPressureSystem:
 
     def fraction(self, s):
         """
-        Radiative fraction per layer and its s-derivative: from s (one RCB), from the three
-        boundaries of set_window, f = rf(s1) + rf(s3) - rf(s2), or 0/1 from fixed zones.
+        Radiative fraction per layer and its s-derivative: from s (one RCB), or from the three
+        boundaries of set_window, f = rf(s1) + rf(s3) - rf(s2).
         """
-        if self.zones is not None:
-            f = (~self.zones[1]).astype(float)
-            return f, np.zeros_like(f)
         if self.window is None:
             return radiative_fraction(s, self.lnP)
         b = list(self.window)
@@ -442,9 +374,7 @@ class RCBPressureSystem:
     def _rcb_hint(self, s):
         """Tell a residual whose physics depends on the convective zone (VirgaClouds' Kzz) the RCB layer."""
         if hasattr(self.fr, 'set_rcb_layer'):
-            if self.zones is not None:
-                self.fr.set_rcb_layer(self.zones[0])
-            elif self.window is not None:
+            if self.window is not None:
                 self.fr.set_rcb_layer(self.window_nstr(s))
             else:
                 self.fr.set_rcb_layer(int(np.clip(np.searchsorted(self.lnP, s, side='right') - 1, 0, self.N - 2)))
@@ -481,7 +411,7 @@ class RCBPressureSystem:
             Jr = c[1] * T0[None, :]          # the last limited-Newton iteration's, at this very point
             self.n_jac_reused += 1
         else:
-            Jr = self.fr.jacobian(T0, method=self.jacobian_method) * T0[None, :]   # dr/dlnT
+            Jr = self.fr.jacobian(T0) * T0[None, :]   # dr/dlnT
             self.n_jac += 1
         T, r, nabla, g, dg_lo, dg_hi, f, df = self.parts(lnT, s)
         J = np.concatenate([Jr[:1], f[:, None] * Jr[1:]])
@@ -500,51 +430,15 @@ class RCBPressureSystem:
         _, J, Gs = self.jacobian(lnT, s, approx=True)
         return np.linalg.solve(J, -Gs)
 
-    def _line_search(self, lnT, step, s, m0, limit=False):
-        """
-        Backtrack from the full step until max|G| decreases; (alpha, G) or (None, None).
-
-        limit=True (clouds): the step also moves the cloud's anchor v, scaled by alpha like the
-        temperature step: trial alpha evaluates the cloud at ln v + alpha theta (lnT + step - ln v),
-        theta = min(1, CLOUD_LIMIT / max|lnT + step - ln v|), and continues it to the trial point.
-        A full step thus moves the cloud's input by at most CLOUD_LIMIT; as alpha -> 0 the trial
-        tends to the current point and, the continuation being first order, the anchor's move
-        changes G only at second order where the cloud is smooth, so the Newton step remains a
-        descent direction. Where the cloud jumps, backtracking shrinks the anchor's move too.
-        The accepted trial keeps its anchor.
-        """
-        cl = self.fr.clouds if limit else None
-        if limit:
-            old = cl.anchor
-            lv = np.log(old['T'])
-            d = self.clip(lnT + step) - lv
-            theta = min(1.0, CLOUD_LIMIT / max(np.max(np.abs(d)), 1e-300))
-            # the anchor at the current point and no limit: every trial has its exact cloud
-            caught_up = theta >= 1.0 and np.array_equal(old['T'], np.exp(lnT))
+    def _line_search(self, lnT, step, s, m0):
+        """Backtrack from the full step until max|G| decreases; (alpha, G) or (None, None)."""
         alpha = 1.0
         while alpha >= 1e-6:
-            trial = self.clip(lnT + alpha * step)
-            if limit:
-                cl.anchor = old
-                la = lv + alpha * theta * d
-                self.fr.move_anchor(np.exp(trial) if caught_up or np.max(np.abs(la - trial)) < 1e-12
-                                    else np.exp(la))
-            G = self.residual(trial, s)
+            G = self.residual(self.clip(lnT + alpha * step), s)
             if np.max(np.abs(G)) < (1 - 1e-4 * alpha) * m0:
                 return alpha, G
             alpha *= 0.5
-        if limit:
-            cl.anchor = old
         return None, None
-
-    def _limits_cloud(self):
-        cl = getattr(self.fr, 'clouds', None)
-        return cl is not None and cl.jacobian not in (False, None, 'fd')
-
-    def _advance_cloud(self, lnT, s):
-        """Move the cloud's anchor toward exp(lnT) by at most CLOUD_LIMIT; (G there, limited)."""
-        limited = self.fr.advance(np.exp(lnT), CLOUD_LIMIT)
-        return self.residual(lnT, s), limited
 
     @staticmethod
     def limit_lnT(lnT_new, lnv_old, delta):
@@ -596,7 +490,7 @@ class RCBPressureSystem:
         newly_frozen = False
 
         def fresh_jacobian(vT):
-            J_ = self.fr.jacobian(vT, method=self.jacobian_method)       # dr/dT at v
+            J_ = self.fr.jacobian(vT)       # dr/dT at v
             self.n_jac += 1
             self._jac_cache = (vT.copy(), J_, self._hint_key())
             return J_
@@ -694,7 +588,8 @@ class RCBPressureSystem:
                 stop = 'pinned at the T bounds'
             elif its - best_it >= FLAT_ITS and flat(FLAT_ITS):
                 stop = 'max|G| flat'
-            elif its - best_it >= WILD_ITS and min(lags[-3:]) > WILD_MOVE:
+            elif (self.near_ok and not self.cold_start and its - best_it >= WILD_ITS
+                  and min(lags[-3:]) > WILD_MOVE):
                 stop = f'max|G| not halved in {WILD_ITS} iterations, with steps cut by over {WILD_MOVE}'
             elif its - best_it >= STALL_ITS:
                 stop = f'max|G| not halved in {STALL_ITS} iterations'
@@ -735,58 +630,34 @@ class RCBPressureSystem:
 
     def solve(self, s, lnT0, tol=1e-10, max_iter=30, broyden=False):
         """
-        Newton on G(.; s) = 0 from lnT0, with the step capped at MAX_DLNT (CLOUD_MAX_DLNT with
-        clouds) and backtracking on max|G|.
+        Newton on G(.; s) = 0 from lnT0: solve_limited with clouds; without, steps capped at MAX_DLNT
+        and backtracking on max|G|.
 
         broyden=True: after the first exact Jacobian, J is corrected after every step by the
         "good" Broyden update J += (dG - J dy) dy^T / (dy^T dy). Whenever the line search fails
         with a Broyden-updated J, the exact one is recomputed and the step retried; the solve
         gives up only when it fails with an exact Jacobian.
-
-        With clouds (CoupledFluxResidual + VirgaClouds with the analytic cloud Jacobian) and a
-        finite CLOUD_LIMIT, the cloud is evaluated at an anchor and continued to first order from
-        it. Each line-search trial moves the anchor toward the trial point by at most CLOUD_LIMIT
-        (as junction voltages are limited in circuit simulation), and the Jacobian is corrected
-        for the limited step: its cloud part is the cloud's response at the anchor
-        (CoupledFluxResidual.jacobian). The solve converges only once the anchor has caught up
-        with the iterate, where G is exact. With CLOUD_LIMIT = inf every trial has its exact cloud.
         """
-        if LIMITED_NEWTON and getattr(self.fr, 'clouds', None) is not None:
+        if getattr(self.fr, 'clouds', None) is not None:
             return self.solve_limited(s, lnT0, tol=tol, max_iter=max_iter)
         lnT = np.array(lnT0, dtype=float)
         v = self.verbose
-        limit = self._limits_cloud()
         G, J, _ = self.jacobian(lnT, s)       # Jacobian first: its kernel also returns r(lnT0)
         exact, its = True, 0
         if v:
             print(f'      Newton at P_rcb = {np.exp(s):.4g} bar: start max|G| {np.max(np.abs(G)):.2e}, '
                   f'tolerance {tol:.0e}', flush=True)
 
-        def cloud_note():
-            if not limit:
-                return ''
-            cl = self.fr.clouds
-            opd = np.asarray(cl.last[3]['opd_per_layer']).sum(axis=0).max()
-            lag = self.fr.cloud_lag(np.exp(lnT))
-            return f', cloud column opd {opd:.2f}' + (f', anchor lags by {lag:.3f} in ln T' if lag > 0 else '')
-
         while its < max_iter:
             m = np.max(np.abs(G))
-            if m < tol and not (limit and self.fr.limiting):
-                break
             if m < tol:
-                # converged on the continued cloud: move the anchor on (G is exact once it arrives)
-                G, limited = self._advance_cloud(lnT, s)
-                its += 1
-                if v:
-                    print(f'      it {its:3d} (anchor move): max|G| {np.max(np.abs(G)):.2e}{cloud_note()}', flush=True)
-                continue
+                break
             if J is None:
                 G, J, _ = self.jacobian(lnT, s)
                 exact = True
             step = np.linalg.solve(J, -G)
-            step *= min(1.0, (CLOUD_MAX_DLNT if limit else MAX_DLNT) / np.max(np.abs(step)))
-            alpha, G_new = self._line_search(lnT, step, s, m, limit)
+            step *= min(1.0, MAX_DLNT / np.max(np.abs(step)))
+            alpha, G_new = self._line_search(lnT, step, s, m)
             if alpha is None:
                 if exact:
                     if v:
@@ -814,73 +685,13 @@ class RCBPressureSystem:
                 i = int(np.argmax(np.abs(G_new)))
                 print(f'      it {its:3d} ({"exact" if exact else "Broyden"} J): max|G| {np.max(np.abs(G_new)):.2e} '
                       f'(row {i}), step {alpha:.3g} x {np.max(np.abs(step)):.3f} in ln T, '
-                      f'min/max T {T.min():.0f}/{T.max():.0f} K, top flux balance {G_new[0]:+.1e}{cloud_note()}',
+                      f'min/max T {T.min():.0f}/{T.max():.0f} K, top flux balance {G_new[0]:+.1e}',
                       flush=True)
-        if limit and self.fr.limiting:
-            G = self.residual(lnT, s, exact=True)   # report and decide on the exact cloud
         if v:
             ok = np.max(np.abs(G)) < tol
             print(f'      {"converged" if ok else "NOT converged"} in {its} iterations, max|G| '
                   f'{np.max(np.abs(G)):.2e}', flush=True)
         return lnT, dict(max_abs_G=float(np.max(np.abs(G))), iterations=its)
-
-
-class RCBPressureNLP:
-    """
-    cyipopt problem in x = [ln T (N), s]:
-
-        maximize   s
-        subject to G(ln T; s) = 0                        (N equalities, RCBPressureSystem)
-                   f_i(s) (nabla_i - grad_ad_i) <= 0     (layers at least partly radiative are
-                                                          stable against convection)
-    """
-
-    def __init__(self, system, s_bounds):
-        self.sys, self.N, self.s_bounds = system, system.N, s_bounds
-        self._key = self._val = None
-        self.history = []
-
-    def _eval(self, x):
-        if x.tobytes() != self._key:
-            N, lnT, s = self.N, x[:self.N], float(x[self.N])
-            G, J, Gs = self.sys.jacobian(lnT, s)
-            T, r, nabla, g, dg_lo, dg_hi, f, df = self.sys.parts(lnT, s)
-            Jfull = np.zeros((2 * N - 1, N + 1))
-            Jfull[:N, :N], Jfull[:N, N] = J, Gs
-            i = np.arange(N - 1)
-            Jfull[N + i, i] = f * (-1.0 / self.sys.dlnP - dg_lo)
-            Jfull[N + i, i + 1] = f * (1.0 / self.sys.dlnP - dg_hi)
-            Jfull[N:, N] = df * (nabla - g)
-            self._key, self._val = x.tobytes(), (np.concatenate([G, f * (nabla - g)]), Jfull)
-        return self._val
-
-    def objective(self, x):
-        return -x[self.N]
-
-    def gradient(self, x):
-        return np.concatenate([np.zeros(self.N), [-1.0]])
-
-    def constraints(self, x):
-        return self._eval(x)[0]
-
-    def jacobian(self, x):
-        return self._eval(x)[1].ravel()
-
-    def intermediate(self, alg_mod, iter_count, obj_value, inf_pr, *args):
-        self.history.append((iter_count, -obj_value, inf_pr))
-
-    def solve(self, lnT0, s0, ipopt_options=None):
-        import cyipopt
-        N = self.N
-        prob = cyipopt.Problem(n=N + 1, m=2 * N - 1, problem_obj=self,
-                               lb=np.concatenate([np.full(N, np.log(50.0)), [self.s_bounds[0]]]),
-                               ub=np.concatenate([np.full(N, np.log(1e4)), [self.s_bounds[1]]]),
-                               cl=np.concatenate([np.zeros(N), np.full(N - 1, -1e19)]), cu=np.zeros(2 * N - 1))
-        opts = {**dict(hessian_approximation='limited-memory', tol=1e-8, constr_viol_tol=1e-8, max_iter=200,
-                       print_level=0, mu_strategy='adaptive'), **(ipopt_options or {})}
-        for k, v in opts.items():
-            prob.add_option(k, v)
-        return prob.solve(np.concatenate([lnT0, [s0]]))
 
 
 # ============================================================================================
@@ -1021,9 +832,9 @@ def solve_rcb_pressure(system, lnT0, s0, G_tol=1e-9, newton_max_iter=30, verbose
     def newton_at(s, lnT_guess, tol):
         stats['newton_solves'] += 1
         last['pinned'] = False
-        system.near_ok = tol == WALK_TOL and TRIAL_FACTOR == 1.0
+        system.near_ok = tol == WALK_TOL
         try:
-            lnT, info = system.solve(s, lnT_guess, tol=(TRIAL_FACTOR if tol == WALK_TOL else 0.1) * tol,
+            lnT, info = system.solve(s, lnT_guess, tol=(1.0 if tol == WALK_TOL else 0.1) * tol,
                                      max_iter=newton_max_iter, broyden=True)
         except ArithmeticError as e:        # e.g. virga's Kzz at an absurd trial T: a failed solve
             say(f'    solve at P_rcb = {np.exp(s):.4g} bar failed ({type(e).__name__}: {e})')
@@ -1078,15 +889,20 @@ def solve_rcb_pressure(system, lnT0, s0, G_tol=1e-9, newton_max_iter=30, verbose
     say(f'  RCB search: starting at level {k} (P = {np.exp(lnP[k]):.4g} bar); {N} levels, '
         f'{np.exp(lnP[0]):.3g}-{np.exp(lnP[-1]):.3g} bar')
     k_req = k
-    lnT, G = cold_solve(lnP[k])
-    while G >= WALK_TOL:                 # too shallow for this start: an adiabat from here overshoots
+    while True:
+        lnT, G = cold_solve(lnP[k])
+        if G < WALK_TOL:
+            try:
+                lnT, h_rad, r = level(k, lnT)
+                break
+            except RuntimeError as e:        # a near miss that is not close to a solution: also a failed start
+                say(f'  {e}')
+        # too shallow for this start: an adiabat from here overshoots
         if k >= N - 2:
             raise RuntimeError(f'Newton failed at every starting level from {k_req} down (|G|={G:.1e})')
         k_old, k = k, min(k + START_STEP, N - 2)
         say(f'  Newton failed at the starting level {k_old} (|G|={G:.1e}): starting deeper, at level {k} '
             f'(P = {np.exp(lnP[k]):.4g} bar)')
-        lnT, G = cold_solve(lnP[k])
-    lnT, h_rad, r = level(k, lnT)
 
     def climb(k, lnT, h_rad, r):
         """From an unstable level, move up until the radiative layers are stable."""
@@ -1296,7 +1112,7 @@ class VirgaClouds:
     `bundle` must have had bundle.virga(...) called, which stores the virga settings.
     """
 
-    def __init__(self, bundle, adiabat_bundle, conv_frac=0.99, jacobian='analytic', engine='tangent'):
+    def __init__(self, bundle, adiabat_bundle, conv_frac=0.99):
         from .climate import get_kzz
         from .grad import did_grad_cp
         import virga.justdoit as vj
@@ -1305,16 +1121,10 @@ class VirgaClouds:
         self.grav = bundle.inputs['planet']['gravity'] / 100.0        # m/s^2, as get_kzz expects
         self.virga_kwargs = {k: v for k, v in bundle.inputs['climate']['virga_kwargs'].items()
                              if 'patchy' not in k}
-        # the cloud's response in the full Jacobian: 'analytic' (virga_tangent), 'fd' (one virga
-        # call per level), or False (cloud held fixed; left to Broyden)
-        self.jacobian = jacobian
         import astropy.units as u
         self.grav_cgs = (bundle.inputs['planet']['gravity'] *
                          u.Unit(bundle.inputs['planet']['gravity_unit'])).to('cm/s^2').value
         self._tangent_setup = None
-        # who computes the exact cloud: 'tangent' (virga_tangent's value pass, = virga to ~1e-9,
-        # no pandas) or 'virga' itself
-        self.engine = engine
         self.aux = None                     # (clear FluxResidual, Fmid, Ftop, mmw) at the latest exact update
         self.n_visible = 0                  # visible-flux evaluations (with a star)
         # anchor: the latest exact cloud (its T, the clear-sky residual and Kzz there). tangent:
@@ -1455,23 +1265,18 @@ class VirgaClouds:
         A = clear.Atmosphere
         if self.rcb_layer is None:
             nstr = self._nstr(A, T, clear.pressure)
-        elif isinstance(self.rcb_layer, tuple):                   # fixed zones, PICASO's nstr
+        elif isinstance(self.rcb_layer, tuple):                   # two zones, PICASO's nstr
             nstr = np.array(self.rcb_layer)
         else:
             nstr = np.array([0, self.rcb_layer, len(T) - 2, 0, 0, 0])
         kz = self._get_kzz(self.grav, clear.tidal, clear.rfaci * Fmid, Ftop, self.adiabat_bundle, nstr, A)
         mmw = float(np.mean(A.mmw_layer))
-        if self.engine == 'virga':
-            bundle.inputs['atmosphere']['profile']['kz'] = kz
-            cld = bundle.virga(**dict(self.virga_kwargs, mmw=mmw))
-            bundle.inputs['clouds']['profile'] = bundle.inputs['clouds']['wavenumber'] = None
-        else:
-            from .virga_tangent import eddysed_tangent
-            N = len(T)
-            out = eddysed_tangent(self.tangent_setup, T, clear.pressure, kz, self.grav_cgs, mmw,
-                                  np.zeros((N, 0)), np.zeros((N, 0)))
-            cld = dict(opd_per_layer=out['opd'], single_scattering=out['w0'], asymmetry=out['g0'],
-                       pressure=out['pressure'], wave=out['wave'])
+        from .virga_tangent import eddysed_tangent
+        N = len(T)
+        out = eddysed_tangent(self.tangent_setup, T, clear.pressure, kz, self.grav_cgs, mmw,
+                              np.zeros((N, 0)), np.zeros((N, 0)))
+        cld = dict(opd_per_layer=out['opd'], single_scattering=out['w0'], asymmetry=out['g0'],
+                   pressure=out['pressure'], wave=out['wave'])
         T = np.array(T, dtype=float)
         self.anchor = dict(T=T, clear=clear, cld=cld, kz=kz, nstr=nstr, Fmid=Fmid, Ftop=Ftop, mmw=mmw)
         self.last = (T, kz, nstr, cld)
@@ -1633,7 +1438,6 @@ class CoupledFluxResidual:
         self._T = self._fr = self._cld = self._clear = None
         self._key = None                    # (anchor, tangent) the cached residual used
         self.n_rebuilds = 0
-        self.n_advances = self.n_limited = 0
         self.vis_jac_calls = self.vis_jac_columns = 0       # the starlight's Jacobian (with a star)
         self.vis_jac_time = 0.0
         fr = self._at(np.asarray(T0, dtype=float))
@@ -1643,27 +1447,13 @@ class CoupledFluxResidual:
 
     def set_rcb_layer(self, k):
         """
-        The solver's current RCB layer, or with fixed zones PICASO's nstr as a tuple; the clouds'
+        The solver's current RCB layer, or with two zones PICASO's nstr as a tuple; the clouds'
         Kzz depends on it (no-op without clouds).
         """
         if self.clouds is not None and k != self.clouds.rcb_layer:
             self.clouds.rcb_layer = k
             self.clouds.anchor = self.clouds.tangent = None     # their Kzz used the old RCB layer
             self._T = None
-
-    @property
-    def limiting(self):
-        """True if the cached residual's cloud is continued from an anchor other than its T."""
-        cl = self.clouds
-        return (cl is not None and cl.anchor is not None and self._T is not None
-                and not np.array_equal(self._T, cl.anchor['T']))
-
-    def cloud_lag(self, T):
-        """max |ln T - ln v| to the cloud's anchor v (0 without clouds)."""
-        cl = self.clouds
-        if cl is None or cl.anchor is None:
-            return 0.0
-        return float(np.max(np.abs(np.log(T) - np.log(cl.anchor['T']))))
 
     def _clear_at(self, T):
         if self._T is not None and np.array_equal(T, self._T):
@@ -1705,36 +1495,6 @@ class CoupledFluxResidual:
     def __call__(self, T, exact=False):
         T = np.asarray(T, dtype=float)
         return self._at(T, exact)(T)
-
-    def move_anchor(self, v):
-        """Evaluate the cloud exactly at v and make it the anchor."""
-        cl = self.clouds
-        v = np.asarray(v, dtype=float)
-        if cl.anchor is None or not np.array_equal(v, cl.anchor['T']):
-            cl.update(self.bundle, self.opacityclass, v)
-            self.n_rebuilds += 1
-
-    def advance(self, T, delta):
-        """
-        Move the cloud's anchor v toward T, by at most delta in max |ln T - ln v|: the cloud is
-        evaluated exactly at v + theta (T - v) in ln T, theta = min(1, delta / max|ln T - ln v|).
-        The residual at T is then the new anchor's cloud continued to T. Returns theta < 1.
-        """
-        cl = self.clouds
-        T = np.asarray(T, dtype=float)
-        if cl.anchor is None:
-            self._at(T, exact=True)
-            return False
-        lv = np.log(cl.anchor['T'])
-        d = np.log(T) - lv
-        m = float(np.max(np.abs(d)))
-        v = T if m <= delta else np.exp(lv + (delta / m) * d)
-        if not np.array_equal(v, cl.anchor['T']):
-            cl.update(self.bundle, self.opacityclass, v)
-            self.n_rebuilds += 1
-        self.n_advances += 1
-        self.n_limited += m > delta
-        return m > delta
 
     def optical_derivatives(self, T, rel_step=1e-4):
         """
@@ -1815,16 +1575,14 @@ class CoupledFluxResidual:
         I = np.eye(N)
         dclear = self.optical_derivatives(v)
         kept = self._kzz_flux
-        if KZZ_FLUX_TANGENT and kept is not None and np.max(np.abs(np.log(v / kept[0]))) <= KZZ_FLUX_LAG:
+        if kept is not None and np.max(np.abs(np.log(v / kept[0]))) <= KZZ_FLUX_LAG:
             Jlev_c, Jmid_c = kept[1:]
-        elif KZZ_FLUX_TANGENT:
+        else:
             self.n_kzz_flux += 1
             Jlev_c, Jmid_c = thermal_flux_jacobian_full(clear.Atmosphere, clear.OpacityWEd, clear.OpacityNoEd,
                                                         clear.ScatteringPhase, clear.Disco, clear.Opagrid,
                                                         *dclear, T=v)
             self._kzz_flux = (v.copy(), Jlev_c, Jmid_c)
-        else:                               # Kzz's convective-flux term left out of its tangent
-            Jlev_c, Jmid_c = np.zeros((N, N)), np.zeros((len(a['Fmid']), N))
         A = clear.Atmosphere
         # d(sum of the top upward flux) ~ d(net flux at the top level): the downward IR at the
         # top is ~3e-4 of the upward
@@ -1843,18 +1601,14 @@ class CoupledFluxResidual:
         cl.tangent_time += time.perf_counter() - t0
         return dclear
 
-    def jacobian(self, T, method='full'):
+    def jacobian(self, T):
         """
-        dr/dT: 'full' (exact, with the optical properties' T-dependence) or 'analytic'/'fd' (frozen).
+        dr/dT, exact, with the optical properties' T-dependence.
         With clouds: the Jacobian of the residual as _at evaluates it, the anchor's cloud
         continued to T, so its cloud part is the cloud's response at the anchor; a tangent there
         is computed first if the latest one is older.
         """
         T = np.asarray(T, dtype=float)
-        if method != 'full':
-            if self.clouds is not None:
-                raise NotImplementedError("with clouds, only the full Jacobian")
-            return self._at(T).jacobian(T, method=method)
         from .flux_jacobian import thermal_flux_jacobian_full, thermal_flux_jacobian_cloud
         cl = self.clouds
         if cl is None:
@@ -1867,69 +1621,38 @@ class CoupledFluxResidual:
                                                                 T=T, return_flux=True)
             fr._seed(T, Flev, Fmid)
             J = fr.rfaci * _assemble(Jlev, Jmid) / fr.norm
-            if fr.compute_reflected and VISIBLE_JACOBIAN:
+            if fr.compute_reflected:
                 J = J + self._visible_jacobian(T, fr, fr, dprops)
             return J
         t0 = time.perf_counter()
         self._at(T)                                                          # makes sure there is an anchor
         dclear = None
-        analytic = cl.jacobian not in (False, None, 'fd')
-        if analytic and (cl.tangent is None or not np.array_equal(cl.tangent['T'], cl.anchor['T'])):
+        if cl.tangent is None or not np.array_equal(cl.tangent['T'], cl.anchor['T']):
             dclear = self._cloud_tangent()
         fr = self._at(T)                                                     # with that tangent
         if dclear is None or not np.array_equal(T, cl.anchor['T']):
             dclear = self.optical_derivatives(T)
         dprops = self._mix_cloud(dclear, fr, self._clear)
         args = (fr.Atmosphere, fr.OpacityWEd, fr.OpacityNoEd, fr.ScatteringPhase, fr.Disco, fr.Opagrid, *dprops)
-        if analytic:
-            t = cl.tangent
-            rg = cl.on_grid(self._cld, fr.Opagrid.wno)
-            basis = t['basis_grid']
-            if self._cld.get('free') is not None:                           # clipped values: no response
-                b = rg(t['basis'] * np.moveaxis(self._cld['free'], 0, 1)[:, None, None])
-                basis = b.reshape(basis.shape)
-            Jlev, Jmid, Flev, Fmid = thermal_flux_jacobian_cloud(
-                *args, basis, t['coef_flat'], rg(self._cld['opd_per_layer']),
-                rg(self._cld['single_scattering']), T=T, return_flux=True)
-        else:
-            Jlev, Jmid, Flev, Fmid = thermal_flux_jacobian_full(*args, T=T, return_flux=True)
+        t = cl.tangent
+        rg = cl.on_grid(self._cld, fr.Opagrid.wno)
+        basis = t['basis_grid']
+        if self._cld.get('free') is not None:                           # clipped values: no response
+            b = rg(t['basis'] * np.moveaxis(self._cld['free'], 0, 1)[:, None, None])
+            basis = b.reshape(basis.shape)
+        Jlev, Jmid, Flev, Fmid = thermal_flux_jacobian_cloud(
+            *args, basis, t['coef_flat'], rg(self._cld['opd_per_layer']),
+            rg(self._cld['single_scattering']), T=T, return_flux=True)
         fr._seed(T, Flev, Fmid)
         J = fr.rfaci * _assemble(Jlev, Jmid) / fr.norm
-        if fr.compute_reflected and VISIBLE_JACOBIAN:
+        if fr.compute_reflected:
             rg = cl.on_grid(self._cld, fr.Opagrid.wno)
             cloud = [rg(self._cld[k]) for k in ('opd_per_layer', 'single_scattering', 'asymmetry')]
-            dcloud = None
-            if analytic:                     # the cloud's response along each level's T
-                dcloud = np.einsum('jmqw,jmk->qjwk', basis, cl.tangent['coef_flat'])
+            # the cloud's response along each level's T
+            dcloud = np.einsum('jmqw,jmk->qjwk', basis, cl.tangent['coef_flat'])
             J = J + self._visible_jacobian(T, fr, self._clear, dclear, cloud, dcloud)
-        if cl.jacobian == 'fd':
-            J = J + self.cloud_jacobian_fd(T)
         cl.jac_calls += 1
         cl.jac_time += time.perf_counter() - t0
-        return J
-
-    def cloud_jacobian_fd(self, T, rel_step=1e-3):
-        """
-        The cloud's part of dr/dT by finite differences: column k is
-        [r(T; cloud at T + h e_k) - r(T; cloud at T)] / h, with T, the chemistry and the gas
-        opacities all at T. The cloud at a level depends on T at many levels (condensation,
-        sedimentation, and Kzz through the fluxes), so every column takes one virga call.
-        Forward differences, h = rel_step * T_k.
-        """
-        T = np.asarray(T, dtype=float)
-        cl = self.clouds
-        r0 = self._at(T, exact=True)(T)
-        anchor, tangent = cl.anchor, cl.tangent
-        clear = anchor['clear']                                            # gas at T
-        J = np.empty((len(T), len(T)))
-        for k in range(len(T)):
-            Tp = T.copy()
-            h = rel_step * T[k]
-            Tp[k] += h
-            _, cld = cl.update(self.bundle, self.opacityclass, Tp)          # cloud (and Kzz) at T + h e_k
-            J[:, k] = (cl.attach(clear, cld)(T) - r0) / h
-            self.n_rebuilds += 1
-        cl.anchor, cl.tangent = anchor, tangent                            # back to the state at T
         return J
 
 
@@ -1943,10 +1666,18 @@ def solve_rce(bundle, opacityclass, T0, rcb_level0, adiabat, G_tol=1e-7, newton_
     `bundle` must have gravity, effective_temp, inputs_climate and atmosphere (chemistry) set.
     rcb_level0 is the shallow level the bracketing search starts from (SHALLOW_START); it should
     lie above the expected RCB, where the starting solve is feasible.
-    clouds: optional VirgaClouds, recomputed with the chemistry at every T.
+    clouds: optional VirgaClouds, recomputed with the chemistry at every T. Without a star this is then rce_free_zones.solve
+    (zones found with T; Kzz from the cloudy fluxes, as PICASO's), started convective below rcb_level0; G_tol, newton_max_iter
+    and two_zones do not apply. With a star, the search below is still used, with Kzz from the clear-sky fluxes (a printed warning says so).
     two_zones: after the RCB, look for one radiative window inside the convective zone
     (solve_rcb_two_zones); the result then has 'nstr' (PICASO's layout) and 'bounds' (s1, s2, s3).
     """
+    if clouds is not None:
+        if FluxResidual.from_bundle(bundle, opacityclass, temperature=T0).compute_reflected:
+            print("solve_rce: WARNING: cloudy atmosphere with a star: the clouds' Kzz uses the clear-sky fluxes, unlike PICASO's", flush=True)
+        else:
+            from . import rce_free_zones
+            return rce_free_zones.solve(bundle, opacityclass, T0, rcb_level0, adiabat, clouds, verbose=verbose)
     t0 = time.perf_counter()
     if verbose:
         print(f'solve_rce: Teff {bundle.inputs["planet"]["T_eff"]} K, '
@@ -1975,9 +1706,8 @@ def solve_rce(bundle, opacityclass, T0, rcb_level0, adiabat, G_tol=1e-7, newton_
         print(f'solve_rce: {"NOT CONVERGED" if info["max_abs_G"] >= G_tol else "RCB UNRESOLVED" if info["unresolved"] else "CONVERGED"} '
               f'(max|G| {info["max_abs_G"]:.1e}) in {wall:.1f} s: {system.n_jac} Jacobians ({system.n_jac_reused} more reused), '
               f'{system.n_flux} residuals, {fr.n_rebuilds} chemistry rebuilds'
-              + (f'; clouds: {clouds.n_calls} exact evaluations ({clouds.engine}, {clouds.time:.1f} s), '
-                 f'{clouds.n_linear} continued from an anchor, {fr.n_limited} of {fr.n_advances} anchor moves '
-                 f'limited, {clouds.n_tangents} tangents ({clouds.tangent_time:.1f} s); Jacobians '
+              + (f'; clouds: {clouds.n_calls} exact evaluations ({clouds.time:.1f} s), '
+                 f'{clouds.n_linear} continued from an anchor, {clouds.n_tangents} tangents ({clouds.tangent_time:.1f} s); Jacobians '
                  f'{clouds.jac_time:.1f} s in all' if clouds is not None else ''),
               flush=True)
     return dict({k: info[k] for k in keys}, **extra, temperature=np.exp(lnT), pressure=system.P, s=s,
@@ -1990,165 +1720,7 @@ def solve_rce(bundle, opacityclass, T0, rcb_level0, adiabat, G_tol=1e-7, newton_
                 cloud_time=clouds.time if clouds is not None else 0.0,
                 cloud_jacobians=clouds.jac_calls if clouds is not None else 0,
                 cloud_tangents=clouds.n_tangents if clouds is not None else 0,
-                cloud_anchor_moves=fr.n_advances, cloud_limited_moves=fr.n_limited,
                 cloud_jacobian_time=clouds.jac_time if clouds is not None else 0.0)
-
-
-# ============================================================================================
-# Detached convective zones: PICASO's level-by-level zone search, with limited Newton inside
-# ============================================================================================
-SUBAD = 0.98       # find_strat: a layer at >= SUBAD * the adiabat next to a zone joins it
-SUPER = 0.02       # find_strat: a radiative layer this far above the adiabat starts a new zone
-IFIRST = 9         # find_strat: no new zone in the top IFIRST + 1 layers
-MAX_CONFIGS = 200  # zone configurations before giving up
-
-
-def solve_zones(system, lnT0, nstr0, G_tol=1e-7, walk_tol=WALK_TOL, newton_max_iter=80, verbose=False,
-                stale_adiabat=False, open_empty=False):
-    """
-    Convective zones found as PICASO's find_strat finds them, one layer at a time, with every
-    fixed-zone configuration solved by RCBPressureSystem.solve_limited (chemistry, opacities and
-    the cloud at T, limited Newton) instead of t_start + profile's outer loop.
-
-    nstr is PICASO's layout (see RCBPressureSystem.set_zones); a second zone exists while
-    nstr[3] != 0. As in find_strat:
-    * grow the zone upward while the radiative layer above it is at >= SUBAD of the adiabat
-      (two layers at once if it is at > 1.8 times the adiabat);
-    * look upward from the zone for the first radiative layer >= SUPER above the adiabat (below
-      layer IFIRST); if there is one, open a second (upper) zone covering it (as EGP does;
-      find_strat opens it empty), or grow the zone to it if it is adjacent;
-    * then, until nothing changes: grow the upper zone up or down, whichever side is more
-      superadiabatic, while either side is at >= SUBAD of the adiabat; grow the lower zone up
-      while the layer above it is; the zones merge when they meet;
-    * finally solve the last configuration to G_tol.
-    Intermediate configurations are solved to walk_tol. Returns (lnT, nstr, info).
-
-    find_strat's quirks, as options: stale_adiabat evaluates nabla_ad once, at entry, and uses it
-    for every decision (find_strat's grad_x); open_empty opens the upper zone with no layers
-    (nstr[3] = i_max) instead of over layer i_max.
-    """
-    say = (lambda *a: print(*a, flush=True)) if verbose else (lambda *a: None)
-    system.verbose = verbose
-    stats = dict(newton_solves=0, newton_its=0, configs=[])
-    nstr = [int(k) for k in nstr0]
-    lnP = system.lnP
-
-    def solve(lnT, tol):
-        if len(stats['configs']) >= MAX_CONFIGS:
-            raise RuntimeError('zone search: too many configurations')
-        system.set_zones(nstr)
-        lnT, info = system.solve_limited(0.0, lnT, tol=0.1 * tol, max_iter=newton_max_iter)
-        stats['newton_solves'] += 1
-        stats['newton_its'] += info['iterations']
-        if info['max_abs_G'] >= tol:
-            raise RuntimeError(f'Newton failed with zones {nstr} (|G|={info["max_abs_G"]:.1e})')
-        T = np.exp(lnT)
-        d, c = np.diff(lnT) / system.dlnP, system.adiabat.layer(T, system.P)[0]
-        if stale_adiabat:
-            if 'c0' not in stats:
-                stats['c0'] = c
-            c = stats['c0']
-        stats['configs'].append(tuple(nstr))
-        zones = [(nstr[1], nstr[2])] + ([(nstr[4], nstr[5])] if nstr[3] != 0 else [])
-        rad = ~system.zones[1]
-        say(f'  zones {zones} (layers; P_top {", ".join(f"{np.exp(lnP[a]):.3g}" for a, _ in zones)} bar): '
-            f'max|G| {info["max_abs_G"]:.1e}, max (nabla - nabla_ad) / nabla_ad in radiative layers below '
-            f'{IFIRST} {np.max(((d - c) / c)[IFIRST:][rad[IFIRST:]]):+.3f}')
-        return lnT, d, c
-
-    def merge_if_met():
-        nonlocal nofczns
-        if nstr[2] == nstr[4]:
-            nofczns = 1
-            nstr[2], nstr[3] = nstr[5], 0
-            say('  the zones met: one zone')
-            return True
-        return False
-
-    nofczns = 2 if nstr[3] != 0 else 1
-    say(f'  zone search from {nstr}')
-    lnT, d, c = solve(np.asarray(lnT0, dtype=float), walk_tol)
-    while d[nstr[1] - 1] >= SUBAD * c[nstr[1] - 1]:
-        nstr[1] -= 2 if d[nstr[1] - 1] / c[nstr[1] - 1] > 1.8 else 1
-        if nstr[1] < 5:
-            raise RuntimeError('convection zone grew to the top of the atmosphere')
-        lnT, d, c = solve(lnT, walk_tol)
-
-    i_max = 0
-    for i in range(nstr[1] - 1, IFIRST - 1, -1):
-        if d[i] - c[i] > 0 and (d[i] - c[i]) / c[i] >= SUPER:
-            i_max = i
-            break
-    if i_max != 0 and i_max + 1 >= nstr[1] and not open_empty:
-        # next to the zone: grow it instead (EGP's upper zone would touch it, find_strat's 'overlap')
-        say(f'  layer {i_max} is superadiabatic, next to the zone: growing it')
-        nstr[1] = i_max
-        lnT, d, c = solve(lnT, walk_tol)
-        i_max = 0
-    if i_max != 0:
-        # The upper zone covers layer i_max, as in EGP (nstr[3] = i_max + 1). find_strat opens it
-        # empty (nstr[3] = i_max), which changes Kzz (get_kzz sees two zones) without making any
-        # layer convective; on t1300g100f4 that removed layer i_max's superadiabaticity, the zone
-        # never grew, and a radiative layer was left 8% superadiabatic.
-        say(f'  layer {i_max} is superadiabatic: opening an upper zone there')
-        nofczns = 2
-        nstr[4], nstr[5] = nstr[1], nstr[2]
-        nstr[1] = i_max
-        nstr[2] = nstr[3] = i_max if open_empty else i_max + 1
-        lnT, d, c = solve(lnT, walk_tol)
-        changed = True
-        while changed:
-            changed = False
-            d1, d2, c1, c2 = d[nstr[1] - 1], d[nstr[3]], c[nstr[1] - 1], c[nstr[3]]
-            while d1 > SUBAD * c1 or d2 > SUBAD * c2:
-                if d1 - c1 >= d2 - c2 or nofczns == 1:
-                    nstr[1] -= 1
-                    if nstr[1] < 3:
-                        raise RuntimeError('convection zone grew to the top of the atmosphere')
-                else:
-                    nstr[2] += 1
-                    nstr[3] += 1
-                    changed = merge_if_met() or changed
-                lnT, d, c = solve(lnT, walk_tol)
-                d1, d2, c1, c2 = d[nstr[1] - 1], d[nstr[3]], c[nstr[1] - 1], c[nstr[3]]
-            while nofczns > 1 and d[nstr[4] - 1] >= SUBAD * c[nstr[4] - 1]:
-                nstr[4] -= 1
-                changed = merge_if_met() or changed
-                lnT, d, c = solve(lnT, walk_tol)
-    say(f'  final solve with zones {nstr} to max|G| < {G_tol:.0e}')
-    lnT, d, c = solve(lnT, G_tol)
-    G = system.residual(lnT, 0.0, exact=True)
-    info = dict(stats, nstr=list(nstr), nofczns=nofczns, max_abs_G=float(np.max(np.abs(G))))
-    return lnT, nstr, info
-
-
-def solve_rce_zones(bundle, opacityclass, T0, rcb_level0, adiabat, G_tol=1e-7, newton_max_iter=80,
-                    verbose=True, clouds=None, **zone_options):
-    """
-    solve_rce for atmospheres that may have a detached convective zone: PICASO's zone search
-    (solve_zones) starting from one zone at layers rcb_level0 .. bottom, each configuration solved
-    with limited Newton, chemistry and clouds recomputed at every T.
-    """
-    t0 = time.perf_counter()
-    fr = CoupledFluxResidual(bundle, opacityclass, T0, clouds=clouds)
-    system = RCBPressureSystem(fr, adiabat)
-    N = system.N
-    lnT, nstr, info = solve_zones(system, np.log(np.asarray(T0, dtype=float)),
-                                  [0, rcb_level0, N - 2, 0, 0, 0], G_tol=G_tol,
-                                  newton_max_iter=newton_max_iter, verbose=verbose, **zone_options)
-    wall = time.perf_counter() - t0
-    if verbose:
-        print(f'solve_rce_zones: {"CONVERGED" if info["max_abs_G"] < G_tol else "NOT CONVERGED"} '
-              f'(max|G| {info["max_abs_G"]:.1e}) in {wall:.1f} s, zones {nstr}: {len(info["configs"])} '
-              f'configurations, {info["newton_its"]} Newton iterations, {system.n_jac} Jacobians, '
-              f'{fr.n_rebuilds} chemistry rebuilds'
-              + (f'; {clouds.n_calls} exact cloud evaluations' if clouds is not None else ''), flush=True)
-    return dict(temperature=np.exp(lnT), pressure=system.P, nstr=nstr, nofczns=info['nofczns'],
-                rcb_layer=nstr[4] if info['nofczns'] == 2 else nstr[1], max_abs_G=info['max_abs_G'],
-                converged=info['max_abs_G'] < G_tol, configs=info['configs'], newton_its=info['newton_its'],
-                jacobians=system.n_jac, flux_calls=system.n_flux, chemistry_rebuilds=fr.n_rebuilds,
-                cloud_updates=clouds.n_calls if clouds is not None else 0,
-                discontinuities=system.discontinuities, wall=wall)
 
 
 # ============================================================================================
@@ -2192,9 +1764,9 @@ def _bracket_boundary(system, slot, k0, lnT0, k_good_lim, k_bad_lim, region, G_t
 
     def newton_at(s, guess, tol):
         last['pinned'] = False
-        system.near_ok = tol == WALK_TOL and TRIAL_FACTOR == 1.0
+        system.near_ok = tol == WALK_TOL
         try:
-            lnT, info = system.solve(s, guess, tol=(TRIAL_FACTOR if tol == WALK_TOL else 0.1) * tol,
+            lnT, info = system.solve(s, guess, tol=(1.0 if tol == WALK_TOL else 0.1) * tol,
                                      max_iter=newton_max_iter, broyden=True)
         except ArithmeticError as e:        # e.g. virga's Kzz at an absurd trial T: a failed solve
             stats['newton_solves'] += 1
@@ -2363,7 +1935,7 @@ def _deep_one_zone(system, lnT1, s1, G_tol, newton_max_iter, say, stats):
         pred = system.clip(lnT + dx)
         stats['tangents'] += 1
         try:
-            out, info = system.solve(s_to, pred, tol=TRIAL_FACTOR * WALK_TOL, max_iter=newton_max_iter, broyden=True)
+            out, info = system.solve(s_to, pred, tol=WALK_TOL, max_iter=newton_max_iter, broyden=True)
             stats['newton_solves'] += 1
             stats['newton_its'] += info['iterations']
             if info['max_abs_G'] < WALK_TOL:

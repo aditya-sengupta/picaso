@@ -9,48 +9,73 @@
 \newcolumntype{C}[1]{>{\centering\arraybackslash}p{#1}}
 \newcommand{\Teff}{T_{\rm eff}}
 \newcommand{\fsed}{f_{\rm sed}}
+\newcommand{\nad}{\nabla_{\rm ad}}
+\newcommand{\Kzz}{K_{zz}}
 
-\title{A continuous radiative-convective boundary in PICASO:\\
-agreement with the existing solver and run time}
+\title{Solving for convective zones and temperature together in PICASO:\\
+accuracy and run time against the existing solver}
 \author{}
 \date{}
 
 \begin{document}
 \maketitle
 
-PICASO finds radiative-convective equilibrium by solving for flux balance with the radiative-convective boundary (RCB) held fixed, then moving the boundary and solving again \citep{mukherjee2023}. The search starts deep and grows the convective zone upward, one or two layers at a time, and it cannot shrink a zone that has grown too far. A single cloudless model therefore takes minutes, and the answer can depend on the initial guess for the boundary. It was unclear whether the boundary could be solved for directly, and whether doing so would give the same atmospheres.
+PICASO finds radiative-convective equilibrium by solving for flux balance with the convective zones held fixed, then moving their boundaries and solving again \citep{mukherjee2023}. The zones can grow but never shrink, so the answer can depend on the initial guess for the radiative-convective boundary (RCB). With self-consistent clouds, the cloud is also held fixed during each solve and updated afterwards. It was unclear how close the resulting profiles are to equilibrium, and whether the zones and the cloud could instead be solved for directly.
 
-It can, once the RCB is treated as a continuous pressure. For cloudless brown dwarfs with one convective zone, the new solver places the RCB within one layer of PICASO's and runs 16--48 times faster. Most of that gain comes from an exact flux Jacobian and a faster flux routine, both of which PICASO's own search can also use. Against PICASO with both changes, the new solver ranges from equally fast to 3.4 times faster. With self-consistent clouds, an extended version is faster than PICASO on six of eight models, by smaller factors, and its profiles are in flux balance with their own clouds, which PICASO's generally are not. Two limits apply. The cloudless solver assumes a single convective zone and gives wrong structures where PICASO finds a detached one, and the cloudy solver does not always reach a consistent set of convective zones.
+They can. Our new solver treats the zone boundaries as part of the solution, and for cloudy models it finds the temperature, cloud and convective zones in a single iteration. On the solar-metallicity Sonora Diamondback grid \citep{morley2024}, 400 cloudy models started from cloud-free profiles, the new solver reaches equilibrium in 211 models and PICASO in 20. PICASO reports convergence for 213, but its convergence test does not check for equilibrium. The gain for cloudy models is in accuracy more than speed. With the same flux routines, the new solver stops sooner in 143 of the 400 models, mostly those below 1300~K, and it is usually slower above 1500~K. For cloud-free models with one convective zone, the two solvers nearly agree, and the new one is 16--48 times faster than PICASO as distributed. Most of that speedup comes from an exact flux Jacobian and a faster flux routine that PICASO can also use.
 
-\section{Why a continuous boundary can be searched efficiently}
+\section{How the zones can be solved for directly}
 
-With the RCB fixed at a layer, flux balance above it and the adiabat below it determine a temperature profile. Every choice of layer gives such a profile, so flux balance alone cannot select the RCB. Physical consistency can. If the RCB is too deep, a radiative layer becomes superadiabatic. If it is too shallow, some convective layer already carries more than $\sigma\Teff^4$ by radiation, so convection would have to carry heat downward. Only the correct RCB passes both tests.
+Flux balance alone cannot select the convective zones, because every choice of zones gives a temperature profile that satisfies it. Physical consistency can. Each layer must be in one of two states: radiative, with balanced flux and $\nabla\le\nad$, or convective, with $\nabla=\nad$ and a radiative flux no larger than $\sigma\Teff^4$, so that convection carries heat upward. If the RCB is too deep, a radiative layer becomes superadiabatic. If it is too shallow, convection would have to carry heat downward in some layer.
 
-These profiles are isolated from one another when the RCB must sit on a grid layer, which is why direct optimization over convective indicators failed: the optimizer had no path from one boundary to the next. The new formulation makes the RCB pressure $P_b$ a continuous variable and lets the layer containing it blend flux balance with the adiabat. The profiles then form a smooth curve $T(P_b)$, and the solution is the deepest stable point on it. Because each trial shows whether the boundary is too deep or too shallow, the solver can bisect on $P_b$ from a shallow start. Optimizing $T$ and $P_b$ together with a general nonlinear solver was less reliable, converging from only three of six starting points.
+For cloud-free models, the new solver makes the RCB pressure a continuous variable, with the layer containing it blending flux balance and the adiabat. The profiles then form a smooth curve in RCB pressure. Each trial on the curve shows whether the boundary is too deep or too shallow, so a few trials bracket the solution.
 
-Figure~\ref{fig:search} shows the effect on the search. PICASO steps through 16 boundary positions and spends its first 50~s at the deepest one, where the radiative zone is largest. The new solver tries seven.
+Clouds make this search unreliable, because the flux changes abruptly where the profile crosses a condensation curve. For cloudy models without a star, the new solver therefore applies the two conditions to every layer at once. Each Newton iteration linearizes the flux and the temperature gradient, then finds the zones and temperatures that together satisfy the linearized conditions. No search over boundaries remains, and zones can grow, shrink or split into two. The cloud and the eddy diffusion coefficient $\Kzz$ that sets its vertical mixing belong to the same iteration. This matters because $\Kzz$ depends on the convective flux, which depends in turn on the cloud, and alternating between the two need not converge.
+
+\section{Cloudy models: accuracy}
+
+We ran both solvers on every solar-metallicity Diamondback model with $\Teff=900$--2400~K, $g=31$--3160~m\,s$^{-2}$ and sedimentation efficiency $\fsed=1$--8, where small values give thick clouds. Both started from the same cloud-free solution and used the same opacities, cloud model and fast flux routines, so the comparison isolates the algorithms. We then recomputed the chemistry, cloud and $\Kzz$ at each final profile. We call a profile in equilibrium if the flux error is at most $10^{-3}\sigma\Teff^4$ in radiative layers, no radiative layer is more than 1\% superadiabatic, and downward convection carries at most 0.5\% of $\sigma\Teff^4$. PICASO computes $\Kzz$ from fluxes at layer midpoints or layer edges, depending on how its last temperature solve ended, so we scored it with whichever gave the smaller error.
 
 \begin{figure}[htb]
 \centering
-\includegraphics[width=0.68\textwidth]{nlp_rcb_search_1500_100.png}
-\caption{RCB pressure assumed by each solver against wall time, for a cloudless model with $\Teff=1500$~K and $g=100$~m\,s$^{-2}$. Both start from an isothermal 1500~K profile. Each marker is a new trial boundary, and the last marker is the solution. Compilation is excluded. This run predates the faster flux routines of Table~\ref{tab:cloudless}.}
-\label{fig:search}
+\includegraphics[width=\textwidth]{nlp_rcb_summary_maps.pdf}
+\caption{The two solvers on 400 cloudy models at solar metallicity, from the same cloud-free starts. Top: which solver's final profile is in equilibrium. Bottom: ratio of the wall times at which the solvers stop, whether or not they have reached equilibrium. Both use the exact Jacobian and faster flux routine. Compilation is excluded.}
+\label{fig:maps}
 \end{figure}
 
-\section{Cloudless models: agreement with PICASO}
+The new solver reaches equilibrium across most of the grid at $\fsed=8$ and in few models at $\fsed=1$ (Fig.~\ref{fig:maps}). PICASO does so mainly for hot, low-gravity models with thin clouds, and it reaches equilibrium where the new solver does not in only one model. Starting PICASO from Diamondback's own cloudy profiles raises its total only from 20 to 31. PICASO usually misses our limits by more than a factor of ten (Fig.~\ref{fig:errors}a), and most of its profiles also miss its own 0.5\% flux tolerance. Looser limits narrow the contrast, but the new solver still reaches equilibrium in more models even when all three are set to 5\%. Where the new solver fails badly, its errors can exceed PICASO's. In the models where the new solver reaches equilibrium, the largest temperature difference between the two is typically 2\%, and 5\% or more in the worst tenth.
 
-In the three models where PICASO finds one convective zone, the two solvers agree on the RCB at 1000 and 2000~K, and in all three models their temperatures differ by less than 1\% when started from the same stored profile. At 1500~K the new solver puts the RCB one layer higher. The likely reason is PICASO's stopping rule: it accepts a flux imbalance of up to 0.5\% of $\sigma\Teff^4$, and its 1500~K solution is close to that limit, while the new solver balances flux to about $10^{-8}$. This explanation has not been checked layer by layer.
+\begin{figure}[htb]
+\centering
+\includegraphics[width=\textwidth]{nlp_rcb_summary_errors.pdf}
+\caption{Largest of the three errors defined in the text, each divided by its limit; profiles below 1 (dashed) are in equilibrium. (a) Fraction of the 400 cloudy models with a smaller error than the value shown. (b) Error against wall time for one model, from the same cloud-free start. Each marker is a Newton step for the new solver and an opacity update for PICASO.}
+\label{fig:errors}
+\end{figure}
 
-The 400 and 700~K models are different. PICASO finds a detached convective zone in both, which a single boundary cannot represent. At 700~K the new solver forces PICASO's intermediate radiative region onto the adiabat, although radiation there carries up to 78\% more than the required flux, and temperatures differ by up to 8\%. The new solver's answer is wrong at 700~K, and at 400~K neither solver's answer is fully consistent. An extension with two convective zones exists and is used for the cloudy models below, but these two models have not been rerun with it.
+One reason is that PICASO's zones cannot shrink. In 139 of the 211 models that the new solver brings to equilibrium, the deep RCB lies below its position in the cloud-free start. PICASO never moved its deep RCB downward in any of the 400 models, and in most of these 139 its final profile requires convection to carry heat downward. This is not the whole explanation, because PICASO also misses equilibrium in most of the remaining 72. The lagged cloud may contribute, but we have not isolated its effect.
 
-\section{Cloudless models: where the speedup comes from}
+PICASO's convergence test does not reveal these errors. It compares successive temperature profiles and cloud optical depths, allowing a mean temperature change of 3~K and a change in optical depth of up to 40\% of its peak, and it does not test the flux, stability or RCB of the final profile. Of the 213 cloudy models that PICASO reports as converged, 19 are in equilibrium. The new solver reports convergence for 191, of which 186 are.
+
+An independent check of the new solver needs a PICASO profile that is itself in equilibrium with two convective zones. Of 18 models that we tried to converge from Diamondback's profiles, using consistent midpoint fluxes, tolerances ten times tighter and many forced updates, one qualified: $\Teff=1700$~K, $g=100$~m\,s$^{-2}$, $\fsed=8$. From a cloud-free start, the new solver agrees with this reference to within 2~K. PICASO differs from it by up to 29~K from the same start, probably because its deep zone begins too shallow and cannot retreat.
+
+As with PICASO, not every cloudy model converges from a cloud-free start. The two solvers report convergence for similar fractions of the grid, but not always for the same models. The new solver's failures are concentrated at small $\fsed$. In three failed models that we traced, a smooth solution exists but is not reached from the cloud-free profile. In three others, the cloud's response to temperature strengthens as $\fsed$ decreases and the solver fails before the target $\fsed$, so we do not know whether a solution exists there.
+
+\section{Cloudy models: run time}
+
+With the same flux routines, neither solver is faster everywhere (Fig.~\ref{fig:maps}, bottom). The new solver is typically 1.6 times faster at 900--1200~K and takes about twice as long at 2000--2400~K. Its unsuccessful runs account for three quarters of its total time, because most of them continue to the iteration limit. Among the models where it converges, the median times are nearly equal.
+
+These ratios compare when the solvers stop, not the time to equal accuracy, since PICASO usually stops outside the limits. Figure~\ref{fig:errors}b shows the difference for the reference model. PICASO stops first, but none of its iterates is in equilibrium, and tightening its tolerances tenfold more than doubles its run time without changing this. The new solver reaches equilibrium at about the time PICASO stops. It takes 11 Newton steps and PICASO 14 opacity updates, but the two kinds of step are not equivalent, because each opacity update contains several Newton steps. PICASO as distributed would be slower than shown here, because it lacks the fast flux routines, but we have not timed it on this grid.
+
+\section{Cloud-free models}
 
 \begin{table}[htb]
+\setlength{\belowcaptionskip}{6pt}
 \centering
-\caption{Wall time in seconds for cloudless models, single-threaded, from the same initial temperature profile. RCB layers are numbered downward. ``Faster fluxes'' replaces PICASO's thermal flux routine with an equivalent one; ``exact Jacobian'' also replaces its finite-difference Jacobian. The new solver uses the same flux routine, and an exact Jacobian that also includes the temperature dependence of chemistry and opacity. Times exclude compilation. Before a fix made during this work, PICASO also recompiled its Newton solver on every call, which added 45--60~s to each model.}
+\caption{Wall time in seconds for cloud-free models, single-threaded, from the same initial temperature profile. RCB layers are numbered downward. ``Faster fluxes'' replaces PICASO's thermal flux routine with an equivalent one, and ``exact Jacobian'' also replaces its finite-difference Jacobian. The new solver uses both. Compilation is excluded.}
 \label{tab:cloudless}
 \small
-\begin{tabular}{lcC{1.5cm}C{2.1cm}C{2.9cm}C{1.5cm}}
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{lC{2.0cm}C{1.4cm}C{1.7cm}C{2.7cm}C{1.4cm}}
 \toprule
 $\Teff$ (K), $g$ (m\,s$^{-2}$) & RCB layer, PICASO / new & PICASO & PICASO, faster fluxes & PICASO, faster fluxes and exact Jacobian & New solver \\
 \midrule
@@ -58,74 +83,20 @@ $\Teff$ (K), $g$ (m\,s$^{-2}$) & RCB layer, PICASO / new & PICASO & PICASO, fast
 1500, 100 & 63 / 62 & 216.6 & 70.4 & 15.2 & 4.5 \\
 2000, 100 & 55 / 55 & 195.3 & 62.4 & 12.1 & 4.7 \\
 \midrule
-\multicolumn{6}{l}{\emph{Detached convective zone in PICASO's solution}} \\
+\multicolumn{6}{l}{\emph{Detached convective zone in PICASO's solution, not allowed in this version of the new solver}} \\
 400, 1000 & 65 / 51 & 157.7 & 51.1 & 10.3 & 5.4 \\
 700, 316 & 60 / 62 & 506.7 & 165.4 & 24.0 & 4.7 \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-Table~\ref{tab:cloudless} separates the sources of the speedup. PICASO builds its Jacobian by perturbing each radiative level in turn and recomputing the fluxes, and these evaluations take about 90\% of its run time at 2000~K. Differentiating the two-stream solution directly gives the whole Jacobian for the cost of a few evaluations of PICASO's original flux routine. Together with the faster flux routine, this makes PICASO's existing search 14--21 times faster without changing its convective zones.
+Without clouds, the solvers agree closely where there is one convective zone: the RCB matches to within a layer and temperatures to within 1\%. Table~\ref{tab:cloudless} separates the sources of the speedup. PICASO builds its Jacobian by perturbing each radiative level in turn and recomputing the fluxes, which takes about 90\% of its run time at 2000~K. Differentiating the two-stream solution directly gives the whole Jacobian for the cost of a few of PICASO's original flux evaluations. With this Jacobian and the faster flux routine, PICASO's existing search runs 14--21 times faster and finds the same zones. The new search adds nothing at 1000~K, where the RCB is close to PICASO's deep starting guess, and a factor of about three at 1500 and 2000~K, where PICASO must step through many boundaries. At 2000~K it needs 11 solves at fixed RCB, against PICASO's 46.
 
-The remaining difference probably comes from the new solver's search and its reuse of the Jacobian between iterations. There is no advantage at 1000~K, where the RCB is close to PICASO's deep starting guess, and a factor of about three at 1500 and 2000~K, where it is much shallower. The new solver's own run time hardly varies between models, because bisection needs a similar number of trials wherever the RCB lies.
-
-Table~\ref{tab:counts} shows the same change as a count of operations. The new solver needs about a quarter as many solves at fixed RCB, and almost none of the flux evaluations. It updates chemistry and opacities somewhat more often, because more than half of its updates go into differentiating the opacities for the exact Jacobian.
-
-\begin{table}[htb]
-\centering
-\caption{Operations needed for the cloudless model with $\Teff=2000$~K and $g=100$~m\,s$^{-2}$.}
-\label{tab:counts}
-\small
-\begin{tabular}{lrr}
-\toprule
- & PICASO & New solver \\
-\midrule
-Solves at fixed RCB & 46 & 11 \\
-Flux evaluations for finite-difference Jacobians & 5171 & 0 \\
-Exact Jacobians & 0 & 17 \\
-Other flux evaluations & 119 & 33 \\
-Chemistry and opacity updates & 94 & 119 \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\section{Self-consistent clouds}
-
-Clouds make the flux depend discontinuously on temperature, since a condensate appears abruptly where the profile crosses its condensation curve. PICASO handles this by holding the cloud fixed during each solve and then replacing it with an average of its last four cloud calculations. The new solver recomputes the cloud at every trial temperature and includes its temperature response in the Jacobian. An exact Jacobian is not enough near such a jump, because the Newton iterations cycle back and forth across it. The solver therefore limits how far the temperature used to compute the opacities and cloud can move at each level per iteration, and tightens that limit where the temperature oscillates. It also allows a second convective zone, whose boundaries are continuous pressures like the RCB.
-
-Table~\ref{tab:cloudy} compares the two solvers on the cloudy models of \citet[their Fig.~3]{morley2024}, using identical opacities, cloud physics and starting profiles. In every model the new solver evaluates the cloud more often than PICASO solves for a new profile, because it does so at every trial temperature. It is still faster in six of the eight. Its advantage is largest at 1800~K, where it converges in few iterations. It is slightly slower in two models: at 1300~K and $\fsed=4$, where it needs ten times as many iterations as at 1800~K, and at 900~K and $\fsed=8$, where PICASO settles after only seven solves. PICASO ran here with its original flux routine and finite-difference Jacobian. Since those account for most of its cost without clouds, some of the advantage in Table~\ref{tab:cloudy} probably comes from them as well, and the comparison with an accelerated PICASO has not been made.
-
-\begin{table}[htb]
-\centering
-\caption{Cloudy models at $g=316$~m\,s$^{-2}$. Both solvers use the same compiled version of the cloud calculation. Flux imbalance is the largest in PICASO's radiative layers, in units of $\sigma\Teff^4$, with the cloud recomputed at its final temperatures; the new solver's is below $10^{-8}$ throughout. Excess radiative flux is the largest amount by which radiation alone exceeds $\sigma\Teff^4$ in a convective layer, in the same units; a dash means that no layer exceeds it.}
-\label{tab:cloudy}
-\small
-\begin{tabular}{cC{1.9cm}C{1.8cm}C{2.7cm}C{1.6cm}C{2.2cm}C{1.5cm}}
-\toprule
-$\Teff$ (K), $\fsed$ & Wall time (s), PICASO / new & PICASO solves at fixed cloud & New: Newton iterations / cloud evaluations & PICASO flux imbalance & Excess radiative flux, PICASO / new & Largest $|\Delta T|/T$ \\
-\midrule
-900, 8 & 36 / 41 & 7 & 70 / 102 & 0.12 & -- / -- & 2.5\% \\
-900, 4 & 189 / 54 & 35 & 84 / 126 & 0.28 & -- / 0.008 & 6.2\% \\
-1300, 8 & 101 / 38 & 23 & 57 / 89 & 0.041 & 0.03 / 0.09 & 1.5\% \\
-1300, 4 & 100 / 106 & 14 & 280 / 378 & 0.21 & 0.17 / 0.009 & 7.8\% \\
-1800, 8 & 56 / 14 & 13 & 27 / 37 & 0.072 & 0.07 / -- & 1.5\% \\
-1800, 4 & 73 / 16 & 12 & 28 / 40 & 0.14 & 0.16 / -- & 8.1\% \\
-2400, 8 & 41 / 19 & 10 & 30 / 41 & 0.002 & 0.001 / -- & 2.8\% \\
-2400, 4 & 166$^{a}$ / 142 & 18 & 202 / 229 & 0.016 & 0.01 / -- & 10.0\% \\
-\bottomrule
-\multicolumn{7}{l}{$^{a}$ PICASO did not converge.}
-\end{tabular}
-\end{table}
-
-The solvers differ more in temperature than they do for cloudless models with one convective zone, and at every $\Teff$ the difference is larger for $\fsed=4$ than for $\fsed=8$. The main cause is probably that PICASO's final profile is not in flux balance with its own cloud: its last cloud was averaged over earlier profiles, and recomputing it leaves imbalances above PICASO's 0.5\% tolerance in all but one model. The new solver removes this imbalance, but its convective zones are not always consistent. In three models some convective layers still carry excess radiative flux. The excess is under 1\% in two of them, but at 1300~K and $\fsed=8$ it reaches 9\% just below the RCB, more than in PICASO's solution, which has a thin radiative layer near there. When the new solver cannot place a stable radiative region between two convective zones, it returns its single-zone solution even if that solution fails this test, so this model's zone structure should be treated as unresolved.
-
-The only irradiated comparison, a cloudy planet ($\fsed=2$) with an internal temperature of 1000~K at 0.04~AU from a Sun-like star, took 116~s with PICASO and 16~s with the new solver. Both searches began at the final RCB, and the profiles agree to within 13~K.
-
-@SWEEP@
+Detached convective zones remain the weak point of the cloud-free solver. The version timed in Table~\ref{tab:cloudless} allows one zone and gives a wrong structure at 700~K. A later version searches for two, but not reliably. Of its 80 solutions at the $\Teff$ and $g$ of the cloudy grid, 78 are in equilibrium, and two at 900~K have a single zone where a detached one is needed. These two supplied the starting profiles of 10 of the 400 cloudy models, for both solvers. PICASO's cloud-free profiles are not all in equilibrium either. In our stored grid, 27\% of the 341 without a star at 900--2400~K exceed PICASO's own tolerances of 0.5\% in flux or 2\% in superadiabaticity, or require downward convection above 0.5\%, although all are reported as converged.
 
 \section{What this means for PICASO}
 
-For cloudless grids, the exact Jacobian and faster flux routine give most of the benefit and can be adopted without changing how PICASO chooses its convective zones. The continuous RCB adds a further gain for models with shallow boundaries, along with a much tighter flux balance, but it should replace the existing search only once the two-zone version reproduces the detached zones at 400 and 700~K. For cloudy models the stronger argument is accuracy: solving for the cloud and temperature together gives profiles in flux balance with their own clouds, which PICASO's alternating updates generally do not reach. @END@
+A profile that PICASO reports as converged should be checked for flux balance, stability and downward convection with the cloud recomputed, since the reported status does not test for them. PICASO's $\Kzz$ should also always use fluxes at the same positions, because the half-layer shift between its two versions is enough to create a spurious convective zone in one 1600~K model. The exact Jacobian and faster flux routine can be adopted now, because they leave PICASO's zones unchanged and give most of the speedup for cloud-free grids. For cloudy models without a star, solving for the zones, temperature and cloud together is the better method where accuracy matters: when the new solver reports convergence, its profile is nearly always in equilibrium, which is rarely true of PICASO's. This conclusion does not yet extend to irradiated planets with clouds, for which the new solver still uses the older boundary search and a $\Kzz$ based on cloud-free fluxes.
 
 \bibliographystyle{plainnat}
 \bibliography{../nlp_rcb_scheme}

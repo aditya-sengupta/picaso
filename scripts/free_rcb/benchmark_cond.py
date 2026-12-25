@@ -17,7 +17,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import benchmark_cloudy as bc               # noqa: E402
 import condensation_limiter as cn           # noqa: E402
-import consistent_limiters as con           # noqa: E402
 
 
 def main():
@@ -32,11 +31,11 @@ def main():
     bc.cloudless_start = lambda model: start
     bc.OUT = os.path.join(HERE, '..', '..', 'figures', 'cloudy', a.out)
     cn.setup(a.model)
-    con.install('spice', 'cond', a.delta)
-    if a.warm_only:
-        warm, cold = cn.limiter(1.0), cn.limiter(0.0)
-        rn.RCBPressureSystem.limit_lnT = lambda self, x, v, delta: (cold if self.cold_start else warm)(x, v, delta)
-    print(f'limiter: cond:{a.delta}{" (tanh in solves from the start profile)" if a.warm_only else ""}, spice Jacobian; {rn.__file__} sha1 '
+    rn.T_LIMIT = float(a.delta)
+    warm = cn.limiter(1.0)
+    cold = cn.limiter(0.0) if a.warm_only else warm
+    rn.RCBPressureSystem.limit_lnT = lambda self, x, v, delta: (cold if self.cold_start else warm)(x, v, delta)
+    print(f'limiter: cond:{a.delta}{" (tanh in solves from the start profile)" if a.warm_only else ""}; {rn.__file__} sha1 '
           f'{hashlib.sha1(open(rn.__file__, "rb").read()).hexdigest()[:10]}', flush=True)
     sys.argv = ['benchmark_cloudy.py', '--model', a.model, '--solver', 'two', '--start-level', '40']
     bc.main()
